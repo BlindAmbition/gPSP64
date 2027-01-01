@@ -114,6 +114,9 @@ typedef enum
   REG_SAVE_A        = 37,     /* three words of scratch for mips_first_write */
   VRAM_DIRTY        = 40,     /* a bit for each 16 KB of video memory: written since the renderer last took a copy */
 
+  PAL_NOTES         = 41,     /* how many colours have changed since then, */
+  PAL_NOTE          = 42,     /* and where the first 8 of them are: bytes from the start of the palette, 0x8000: and the next one */
+
   REG_MAX           = 64
 } ext_reg_numbers;
 
@@ -126,8 +129,10 @@ u32 function_cc execute_arm_vram(u32 cycles);
 u32 check_and_raise_interrupts(void);
 #ifndef LAZY_EVENTS
 #define VRAM_CHANGES() ((void)0)
+#define video_unseen_write(at, bytes) true
 #define VRAM_CHANGED(offset) ((void)0)
 #define PAL_CHANGES()  ((void)0)
+#define PAL_NOTED(offset) ((void)0)
 #define OAM_CHANGES()  reg[OAM_UPDATED] = 1
 #else
 void init_events(void);
@@ -138,6 +143,7 @@ bool time_write_timer(u32 ioreg, u32 value);
 void time_read(u32 ioreg);
 void video_catch_up(void);
 void video_first_write(u32 flag);
+bool video_unseen_write(u32 at, u32 bytes);     /* a large write to video memory: true if no line that has been passed shows what was there. Then nothing else has to be done first */
 void hdma_change(void);
 /* To be used before a write to video memory, palette or sprite table: everything the beam has passed so far
  * gets drawn with the old contents. */
@@ -145,6 +151,8 @@ void hdma_change(void);
 /* and this with it, before or after the write: where in vram */
 #define VRAM_CHANGED(offset) ((void)(reg[VRAM_DIRTY] |= 1 << ((offset) >> 14)))
 #define PAL_CHANGES()  do { if (!reg[PAL_TOUCHED]) video_first_write(PAL_TOUCHED); } while (0)
+#define PAL_NOTE_ROOM 8
+#define PAL_NOTED(offset) do { u32 n_ = reg[PAL_NOTES]++; if (n_ < PAL_NOTE_ROOM) reg[PAL_NOTE + n_] = (offset); } while (0)    /* after that */
 #define OAM_CHANGES()  do { if (!reg[OAM_TOUCHED]) video_first_write(OAM_TOUCHED); } while (0)
 #endif
 cpu_alert_type check_interrupt(void);

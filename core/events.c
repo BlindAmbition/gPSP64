@@ -73,11 +73,17 @@ static void record_lines(u32 upto)
  * target too: Crystal Advance Redux has such a DMA running while a battle begins. */
 enum { HDMA_NONE, HDMA_STRICT, HDMA_BATCH };
 static u32 hdma_mode;
+static u32 hdma_cost;                   /* cycles that the DMA takes after each line */
+static bool hdma_others;                /* it is not only about how layers are turned */
+static u32 hdma_words;                  /* not 0: it is only one, and brings so many words from RAM for how layers 2 and 3 are turned */
+u32 video_late;                         /* windows, fades and so on may have changed already, but the registers do not show it */
 #define HDMA_LINES 16
 
 static u32 look_at_hdma(void)
 {
-  u32 i, mode = HDMA_NONE;
+  u32 i, mode = HDMA_NONE, cost = 0, count = 0;
+  hdma_others = false;
+  hdma_words = 0;
   for (i = 0; i < 4; i++)
   {
     const dma_transfer_type *d = &dma[i];
@@ -90,11 +96,24 @@ static u32 look_at_hdma(void)
         (d->dest_direction == DMA_RELOAD || (d->dest_direction == DMA_FIXED && bytes <= (d->length_type == DMA_16BIT ? 2 : 4))) &&
         ((to >= 0x04000010 && to + bytes <= 0x04000040) || (to >= 0x04000040 && to + bytes <= 0x04000056) ||
          (to >> 25 == 1 && bytes <= 32 && (to & 0x7FFF) + bytes <= 0x8000 && !code_in(to, bytes))))
+    {
       mode = MAX(mode, HDMA_BATCH);
+      hdma_others |= to < 0x04000010 || to + bytes > 0x04000040;
+      if (!count++ && d->length_type == DMA_32BIT && d->dest_direction == DMA_RELOAD && to == 0x04000020 && d->length >= 4 && d->length <= 8 &&
+          !(d->length & 1) && !(d->source_address & 3) && d->source_address >> 25 == 1)
+        hdma_words = d->length;
+      else
+        hdma_words = 0;
+      cost += d->length * (def_seq_cycles[d->source_address >> 24 & 15][d->length_type == DMA_16BIT ? 0 : 1] +
+                           def_seq_cycles[to >> 24 & 15][d->length_type == DMA_16BIT ? 0 : 1]);
+    }
     else
 #endif
       mode = HDMA_STRICT;
   }
+  if (mode != HDMA_BATCH)
+    hdma_words = 0;
+  hdma_cost = cost;
   return mode;
 }
 
@@ -171,6 +190,83 @@ static u32 hdma_line(dma_transfer_type *d)
   return d->length * (def_seq_cycles[(from >> 24) & 15][size - 1] + def_seq_cycles[target][size - 1]);
 }
 
+#ifdef N64
+/* n lines from this one on, each with its DMA. Returns the cycles they take. */
+static u32 hdma_rows(u32 at, u32 n)
+{
+  u32 i, cycles = 0, last = at + n;
+  if (gfx_skip && n > 1)                        /* nobody will see it: only the last row counts */
+  {
+    record_lines(last);
+    for (i = 0; i < 4; i++)
+      if (dma[i].start_type == DMA_START_HBLANK)
+      {
+        dma[i].source_address += (n - 1) * (dma[i].length << (dma[i].length_type == DMA_16BIT ? 1 : 2));
+        cycles += n * hdma_line(&dma[i]);
+      }
+    video_dirty |= 31;
+    return cycles;
+  }
+  while (at < last)
+  {
+    record_lines(++at);
+    for (i = 0; i < 4; i++)
+      if (dma[i].start_type == DMA_START_HBLANK)
+        cycles += hdma_line(&dma[i]);
+  }
+  return cycles;
+}
+
+/* The ground of a race track: hdma_words is not 0. What the DMA takes from the game's memory is copied at the next stop, because some games write the table
+ * anew close behind the beam. The lines can wait longer, and many at a time take less. */
+static u32 hdma_table[160 * 8];
+static u32 hdma_taken;                  /* the first line of this frame whose row is not there yet */
+static void hdma_take(u32 upto)
+{
+  dma_transfer_type *d = dma;
+  if (hdma_taken >= upto)
+    return;
+  while (d->start_type != DMA_START_HBLANK && d < dma + 3)
+    d++;
+  for (; hdma_taken < upto; hdma_taken++)
+  {
+    u32 from = d->source_address & 0x0FFFFFFF, *to = hdma_table + hdma_taken * hdma_words, i;
+    for (i = 0; i < hdma_words; i++, from += 4)
+      to[i] = address32(memory_map_read[from >> 15], from & 0x7FFF);
+    d->source_address = from;
+  }
+}
+static void hdma_turned(u32 at, u32 last)
+{
+  const u32 *row;
+  u32 i;
+  hdma_take(last);
+  if (gfx_skip)                         /* nobody will see it: only the last row counts */
+  {
+    record_lines(last);
+    at = last;
+  }
+  while (1)
+  {
+    if (at < last)
+      record_lines(++at);
+    if (last > at + 1 && gfx_rows(at, last, hdma_table + (at - 1) * hdma_words, hdma_words))         /* the DMA after line at-1 makes line at, and so on */
+      lines_done = at = last;
+    row = hdma_table + (at - 1) * hdma_words;
+    for (i = 0; i < hdma_words; i++)
+      ((u32 *)io_registers)[REG_BG2PA / 2 + i] = row[i];
+    for (i = 0; i < hdma_words >> 2; i++)
+    {
+      affine_reference_x[i] = (s32)(row[i * 4 + 2] << 4) >> 4;
+      affine_reference_y[i] = (s32)(row[i * 4 + 3] << 4) >> 4;
+    }
+    video_dirty |= 8;
+    if (at == last)
+      return;
+  }
+}
+#endif
+
 /* ---------------------------------------------------------------- an interrupt after every line
  * Some screens want to be interrupted at the end of every line, to move a layer or change a fade: FireRed's trainer card
  * and about half of its battle transitions. Then the game, the interrupt handler and the code here push each other out of
@@ -188,21 +284,22 @@ u32 call_pc;                            /* where the game was interrupted */
 static u32 calls_time;                  /* what the ones before have taken */
 static u32 calls_line, calls_pos;       /* what the clock really says */
 static u32 calls_debt;                  /* the time of calls that have been left out, and that has not passed yet */
-static bool calls_dma;                  /* the DMA waits with them */
+static bool calls_dma;                  /* the DMA waits with them, or (calls_on is false) until the next stop or until somebody wants to know */
 static u32 hdma_from;                   /* then: the first line of this frame that has not had its DMA */
 
 /* Lines and their DMA up to, but without, this one. Returns the cycles it takes. */
 static u32 hdma_lines(u32 upto)
 {
-  u32 i, cycles = 0;
-  for (; hdma_from < upto; hdma_from++)
+  u32 from = hdma_from;
+  if (from >= upto)
+    return 0;
+  hdma_from = upto;
+  if (hdma_words)
   {
-    record_lines(hdma_from + 1);
-    for (i = 0; i < 4; i++)
-      if (dma[i].start_type == DMA_START_HBLANK)
-        cycles += hdma_line(&dma[i]);
+    hdma_turned(from, upto);
+    return (upto - from) * hdma_cost;
   }
-  return cycles;
+  return hdma_rows(from, upto - from);
 }
 /* Before the settings of such a DMA change. The clock is up to date. */
 void hdma_change(void)
@@ -300,8 +397,6 @@ void hdma_change(void) {}
 void video_catch_up(void)
 {
   u32 pos, l;
-  if (hdma_mode == HDMA_BATCH && line < 160 && !calls_dma)
-    time_sync();
   if (lines_done >= 160 || line >= 160)
     return;
   pos = line_pos + line_lag + elapsed();
@@ -335,6 +430,20 @@ void video_first_write(u32 flag)
   reg[flag] = 1;
 }
 
+bool video_unseen_write(u32 at, u32 bytes)
+{
+  if (reg[VRAM_TOUCHED])
+    return true;                /* somebody has taken care of that */
+#ifdef N64
+  if (line >= 160)
+    return false;
+  video_catch_up();
+  return gfx_unseen(at, bytes);
+#else
+  return false;
+#endif
+}
+
 static u32 next_video_event(void)
 {
   u32 dispstat = read_ioreg(REG_DISPSTAT);
@@ -351,15 +460,16 @@ static u32 next_video_event(void)
 #ifdef CALL_LINES
   {
     bool on = dispstat & 0x10 && read_ioreg(REG_IE) & IRQ_HBLANK &&
-              hdma_mode != HDMA_STRICT, both = on && hdma_mode == HDMA_BATCH;
+              hdma_mode != HDMA_STRICT, late = hdma_mode == HDMA_BATCH;
     if (on && !calls_on)
       calls_from = line + hblank_seen;
-    if (both && !calls_dma)
-      hdma_from = line >= 160 ? 160 : line + hblank_seen;
-    if (!both && calls_dma)
+    if (late && !calls_dma)
+      hdma_from = hdma_taken = line >= 160 ? 160 : line + hblank_seen;
+    else if (calls_dma && (!late || on != calls_on))
       hdma_change();
     calls_on = on;
-    calls_dma = both;
+    calls_dma = late;
+    video_late = on || (late && hdma_others);
     if (on)
     {
       s32 h = (s32)(calls_last() - line) * LINE_CYCLES + DRAW_CYCLES - (s32)line_pos;
@@ -400,16 +510,15 @@ static bool video_advance(u32 cycles, int *dma_cycles)
       if (line < 160 && hdma_mode && !calls_dma)
       {
         write_ioreg(REG_VCOUNT, line);
-        record_lines(line + 1);
-        for (i = 0; i < 4; i++)
-          if (dma[i].start_type == DMA_START_HBLANK)
-          {
-            if (hdma_mode == HDMA_BATCH)
-              *dma_cycles += hdma_line(&dma[i]);
-            else
+        {
+          record_lines(line + 1);
+          for (i = 0; i < 4; i++)
+            if (dma[i].start_type == DMA_START_HBLANK)
               dma_transfer(i, dma_cycles);
-          }
+        }
       }
+      else if (line < 160 && calls_dma && !calls_on)
+        *dma_cycles += hdma_cost;
       if (dispstat & 0x10 && !calls_on)
         irq_waiting |= IRQ_HBLANK;
     }
@@ -431,7 +540,11 @@ static bool video_advance(u32 cycles, int *dma_cycles)
     if (line == 160)
     {
       if (calls_dma)
-        *dma_cycles += hdma_lines(160);
+      {
+        u32 took = hdma_lines(160);
+        if (calls_on)
+          *dma_cycles += took;
+      }
       record_lines(160);
       dispstat |= 0x01;
       write_ioreg(REG_VCOUNT, line);
@@ -447,7 +560,7 @@ static bool video_advance(u32 cycles, int *dma_cycles)
       line = 0;
       lines_done = 0;
 #ifdef CALL_LINES
-      hdma_from = 0;
+      hdma_from = hdma_taken = 0;
       dry_new_frame();
 #endif
       dispstat &= ~0x01;
@@ -465,6 +578,14 @@ static bool video_advance(u32 cycles, int *dma_cycles)
     }
     else
       dispstat &= ~0x04;
+  }
+  /* Not any later: some games write the table anew close behind the beam (the title of Yoshi's Island) */
+  if (line < 160 && calls_dma && !calls_on)
+  {
+    if (hdma_words && hdma_from >= (line & ~(HDMA_LINES - 1)))
+      hdma_take(line + hblank_seen);
+    else
+      hdma_lines(line + hblank_seen);
   }
   write_ioreg(REG_VCOUNT, line);
   write_ioreg(REG_DISPSTAT, (read_ioreg(REG_DISPSTAT) & ~7) | (dispstat & 7));
@@ -800,6 +921,26 @@ void time_read(u32 ioreg)
     if (timer[i].status == TIMER_CASCADE)
       count = timer[i].count;
     write_ioreg(REG_TMXD(i), -(count >> timer[i].prescale));
+
+    /* The same with a slow timer: games with the library for the wireless adapter look for one like that, 30 times 2 ms */
+    if (timer[i].status == TIMER_PRESCALE && timer[i].prescale)
+    {
+      u32 now = cpu_ticks + elapsed();
+      if (reg[REG_PC] == poll_pc && now - poll_ticks < 64)
+      {
+        if (++polls > 6)
+        {
+          u32 d = (count & ((1 << timer[i].prescale) - 1)) + 1;
+          s32 left = (s32)reg[CYCLES_LEFT];
+          reg[CYCLES_LEFT] = left - (s32)MIN(d, (u32)MAX(left, 0));
+          now = cpu_ticks + elapsed();
+        }
+      }
+      else
+        polls = 0;
+      poll_pc = reg[REG_PC];
+      poll_ticks = now;
+    }
   }
 }
 

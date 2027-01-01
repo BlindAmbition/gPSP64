@@ -2,6 +2,18 @@
 
 Every version that comes out here counts 0.1 up.
 
+## 1.2 (1 January 2027)
+
+* Much faster at the console's original clocks: *Yoshi's Island: Super Mario Advance 3*, *F-Zero: Maximum Velocity* and *Pokémon Pinball: Ruby & Sapphire*. They keep their full speed and show 41 to 60 pictures a second where it was 13 to 55 before (in a test emulator at the speed of that console)
+* Races in *Mario Kart: Super Circuit* leave more time to spare, too
+* No more slow moments while *Mega Man Battle Network 5* starts up (games that look for a wireless adapter)
+* All games: sound channels that are switched on but silent take no time any more
+
+## 1.1 (not released on its own)
+
+* Race tracks (*Mario Kart: Super Circuit*) show about 45% more pictures a second: the ground is worked out by the graphics chip's processor now, not by the CPU
+* Large copies that games make with DMA take less time
+
 ## 1.0 (1 January 2027)
 
 The first version on GitHub. Before it there were only test versions, under the name GBA64.

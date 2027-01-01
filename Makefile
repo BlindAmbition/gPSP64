@@ -27,16 +27,16 @@ ifdef LINES
 FLAGS  += -gline-tables-only -fdebug-info-for-profiling
 endif
 ifndef PLAIN
-FLAGS  += $(if $(wildcard core/hot.prof),-fprofile-sample-use=core/hot.prof -mllvm -profile-guided-section-prefix=false)
+FLAGS  += $(if $(wildcard core/hot.prof),-fprofile-sample-use=core/hot.prof -mllvm -profile-guided-section-prefix=false -mllvm -profile-summary-cutoff-hot=950000)
 endif
 CFLAGS   := $(FLAGS) -std=gnu11
 CXXFLAGS := $(FLAGS) -std=gnu++17 -fno-exceptions -fno-rtti
 
 CORE   := main.o events.o cpu.o gba_memory.o video.o sound.o stubs.o state.o
 SYS    := sys.o save.o clock.o audio.o gfx.o colour.o player.o
-OBJS   := $(OUT)/crt0.o $(OUT)/rsp.o $(OUT)/swap.o $(OUT)/turn.o $(OUT)/chain.o $(OUT)/bios.o $(addprefix $(OUT)/,$(CORE) $(SYS)) $(JIT)
+OBJS   := $(OUT)/crt0.o $(OUT)/rsp.o $(OUT)/swap.o $(OUT)/turn.o $(OUT)/ground.o $(OUT)/chain.o $(OUT)/bios.o $(addprefix $(OUT)/,$(CORE) $(SYS)) $(JIT)
 
-VERSION ?= 1.0
+VERSION ?= 1.2
 all: $(OUT)/player.z64 $(if $(TEST),,$(OUT)/gPSP64.z64)
 
 $(OUT):
@@ -60,6 +60,8 @@ $(OUT)/swap.o: n64/swap.S | $(OUT)
 	clang $(TARGET) -c $< -o $@
 $(OUT)/turn.o: n64/turn.S | $(OUT)
 	clang $(TARGET) -c $< -o $@
+$(OUT)/ground.o: n64/ground.S | $(OUT)
+	clang $(TARGET) -c $< -o $@
 
 define compile                                                          # source, compiler, flags
 $(OUT)/$(notdir $(basename $(1))).o: $(1) $(wildcard core/dry_run.c core/rom_units.c core/*.h core/mips/*.h core/mips/*.c n64/*.h include/*.h core/hot.prof) tools/hilo.py tools/slots.py | $(OUT)
@@ -69,7 +71,9 @@ $(OUT)/$(notdir $(basename $(1))).o: $(1) $(wildcard core/dry_run.c core/rom_uni
 endef
 $(foreach s,core/main.c core/events.c core/gba_memory.c core/sound.c core/stubs.c core/state.c core/cpu_threaded.c,$(eval $(call compile,$(s),clang,$(CFLAGS))))
 $(foreach s,n64/sys.c n64/save.c n64/clock.c n64/audio.c n64/gfx.c n64/colour.c n64/player.c,$(eval $(call compile,$(s),clang,$(CFLAGS))))
-$(foreach s,core/cpu.cc core/video.cc,$(eval $(call compile,$(s),clang++,$(CXXFLAGS))))
+$(eval $(call compile,core/cpu.cc,clang++,$(CXXFLAGS)))
+# small: the renderer for what the graphics chip cannot do
+$(eval $(call compile,core/video.cc,clang++,$(patsubst -O2,-Os,$(CXXFLAGS))))
 
 # UNORDERED=1: without the places that tests/order.py has worked out, which only suit functions of the size they had then
 ifdef UNORDERED

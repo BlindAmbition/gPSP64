@@ -13,7 +13,7 @@ the address work, the picture is drawn by the console's two graphics processors,
 | `core/dry_run.c` | finds out whether an interrupt handler would do anything |
 | `core/mips/thumb_n64.c`, `core/mips/arm_n64.c` | Thumb and ARM to MIPS III. Rare ARM instructions go through gpSP's `mips_emit.h` |
 | `core/mips/mips_stub.S`, `n64/fastmem.S` | the assembly side: jumps between blocks, exceptions, TLB |
-| `n64/gfx.c`, `n64/rsp.S` | the picture: jobs from the CPU, RDP commands made by the RSP |
+| `n64/gfx.c`, `n64/rsp.S`, `n64/ground.S` | the picture: jobs from the CPU, RDP commands made by the RSP, and its other program, for rotated backgrounds |
 | `n64/` rest | start-up, video, sound, saves, clock, controller, main loop |
 | `menu/` | the list of games, a program of its own: SD card, saves, starting the player; and the settings and save states over a game. `menu/libcart` (devwizard64, from libdragon, public domain there) talks to the flashcarts, `menu/fatfs` (ChaN) knows the file system, `menu/font.c` is made from Inter (SIL Open Font License) by `tools/font.py` |
 | `tools/` | `build.py` puts the files together (`game`: the player and one game in one .z64, which the tests use), and `hilo.py` + `slots.py`, which every C file passes through |
@@ -38,12 +38,12 @@ the address work, the picture is drawn by the console's two graphics processors,
 - **Translated code.** 2 MB, filled round and round in 16 parts, so that the oldest code goes when there is no more room.
 - **Code in RAM.** Compared with what was translated each time RAM code is entered, and watched when RAM code writes near it.
 - **Time.** The game runs until something has to happen. VCOUNT, DISPSTAT and timers are worked out when they are read. DMA after every
-  line into scroll, window or blend registers is done 16 lines at a time, and so are interrupts after every line, and both together. If the
+  line into scroll, window or blend registers is done at the next stop or when somebody wants to know, at the latest after 16 lines, and so are interrupts after every line, and both together. If the
   interrupt handler would do nothing, it is not called at all: `core/dry_run.c` follows it without changing anything and finds out. (FireRed leaves
   this interrupt on for a whole battle after some of its transitions.) When it does something, mostly it copies a few values that depend on the
-  line into registers. The dry run writes down only the steps that this takes, and they are done for up to 16 lines at a time, without the game's code.
+  line into registers. The dry run writes down only the steps that this takes, and they are done for up to 16 lines at a time, without the game's code. That goes for a colour, too.
   Four such ways through a handler are kept, each as long as the values it went by have not changed. That is what FireRed's battle transitions
-  needed. A loop that waits for the next interrupt is recognised as well. With the sound driver that nearly all games share, the refills of its
+  needed. A loop that waits for the next interrupt, for the beam or for a slow timer is recognised as well: the time jumps to where something changes. With the sound driver that nearly all games share, the refills of its
   buffers wait for the next stop. Writing a byte to the flash chip takes its 20 microseconds.
 - **Picture.** Lines with the same registers are drawn as one block. The CPU writes short jobs. The RSP puts the tiles of a row of the map
   together to a strip, 256 x 8 dots with one byte each, and writes the RDP commands. The RDP needs about half a microsecond to begin a line of
@@ -53,14 +53,24 @@ the address work, the picture is drawn by the console's two graphics processors,
   make (object window) is drawn into the Z buffer, and what belongs inside or outside is compared with that. Windows whose edges change from line
   to line (circles, jagged shapes: `draw_edges()`) are drawn in one go as well when one side of them is just a colour, otherwise by way of the Z buffer.
   If the brightness changes
-  from line to line, the picture is drawn as it is and gets a white or black veil (`draw_fades()`).
+  from line to line, the picture is drawn as it is and gets a white or black veil (`draw_fades()`), or only the layers that it concerns are drawn in pieces.
+- **Colours for the RDP.** It loads 256 at a time, already faded or scaled for transparency, from a ring of 192 such tables. Many games write all of their colours for each
+  picture, and few are really others: then only the palettes of 16 that changed are made again and loaded over the table from an earlier picture (`use_tlut()`). A colour
+  that is another one on each line (Yoshi's Island: the sky) is noted with its line in `hues`, and only what shows that colour is drawn in pieces, mostly the background colour.
+- **Writes to video memory while a picture is on its way.** What has been recorded has to go off before a game changes what it shows, and a picture in many small pieces takes long.
+  So the player first looks whether any recorded line shows that part at all (`gfx_unseen()`). Pokemon Pinball is mostly not done with its new tiles when a picture begins.
+  A DMA copy that starts at once passes without a stop if nothing is due until then.
   Bitmap modes and sprites with mosaic still go through gpSP's own renderer, which is slower.
 - **Rotated backgrounds** (modes 1 and 2). As long as the matrix stays the same from line to line (the big wheel in Mario Kart's menus), the background is one
   flat picture, and the RDP turns it: `draw_spun_layer()`. The CPU puts it together in memory when its tiles or its map have changed, and sends it in pieces of about 47 x 34
   dots, two triangles or a few more each. They overlap by an eighth of a dot, so there are no gaps (not if it is see-through: there a dot would count twice).
   In each picture 0 to 7 of the 38400 dots are another one than a GBA's. Only for backgrounds up to 256 x 256, from half to eight times their size. Otherwise, and for the ground in Mario Kart's races, whose
-  matrix changes on each line, the CPU finds out which colour number each dot has (`n64/turn.S`, 5 instructions for
-  one that is the same as the one before), and the RDP draws that as a picture of 256 colours. Both have windows, brightness
+  matrix changes on each line, the RSP finds out which colour number each dot has, and the RDP draws that as a picture of 256 colours. For that the RSP has a second program,
+  `n64/ground.S`: its 4 KB for programs are full, so the CPU puts that one there and starts it when there are such lines, and it loads the usual one over itself at the end. Eight dots at a time
+  it works out where they are in a memory of 32 tiles, looks whether the tiles are there, and then needs three instructions for each dot. While it writes eight dots, the tiles for the next ones are on their way.
+  The 85 lines of a race's ground in Mario Kart take it about 4 ms, with some 1200 tiles fetched. F-Zero has two such layers on all 160 lines. The upper one hides four fifths of the
+  lower one: it notes where it has eight dots without a hole, and the lower one leaves those out. And the RSP begins with the first lines while the CPU is still recording the last ones and the RDP is
+  still drawing the picture before (`ground_ahead()`). The table with a matrix for each line goes straight from the game's memory to the RSP's list (`gfx_rows()`). The CPU needed a quarter of a frame for the same (`n64/turn.S`, which still does what is too far apart: more than 8 dots of the layer from one to the next, or 3.4 downwards). Both have windows, brightness
   and transparency like any other layer.
 - **Nobody waits for the picture.** After the last line everything goes off to the RSP and the RDP, and the game continues. `player.c` shows the picture
   when it is complete. The RSP first takes a copy of what has changed in video memory (in pieces of 16 KB); the game's next write to video memory only

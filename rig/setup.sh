@@ -16,13 +16,15 @@
 #                           transfers not on 8, RSP transfers over the end of its memory (the boot code does that once),
 #                           cached accesses of the CPU to anything but the 8 MB of memory (a console would hang)
 #                         - RCP_US=a,b: the RSP is finished a microseconds after it was started, the RDP b after that, and
-#                           their work is done as late as possible (with CM_CLOCK=1). RDP_STOP=n, RSP_STOP=n: after n
+#                           their work is done as late as possible (with CM_CLOCK=1). RCP_US=auto: as long as a Nintendo 64's chips would take
+#                           for these commands, by the rules of tests/rdptime.py and the clocks of RSP_LATE=100. RDP_STOP=n, RSP_STOP=n: after n
 #                           lists or starts they do nothing any more
 #                         - RSP_LATE=n: transfers of the RSP take as long as on a console (100) or longer, and happen when the
 #                           program looks; what the RDP gets is drawn only when somebody waits for it. RSP_STAT=1: clocks,
 #                           instructions and transfers of every run
 #                         - CM_DPLOG=1, CM_DPDUMP=file, CM_JOBS=1, CM_PILOG=1: what the RDP gets, the RSP's jobs, reads from
-#                           the cartridge. CM_PROF=1: how often each instruction ran, also for normal builds (prof.bin)
+#                           the cartridge. CM_PROF=1: how often each instruction ran, also for normal builds (prof.bin);
+#                           CM_PROF_AT=a-b: only from second a to second b of the program's time
 #                         - CM_RULES=1: "RULE: ..." once for every instruction that breaks a rule of the VR4300: jumps in delay slots,
 #                           mult too soon after mflo, too little time around mtc0, tlbwr, tlbp and eret, operands with more than 32 bits
 #                           (words_differ and n64/turn.S are meant that way), two entries of the TLB for one address

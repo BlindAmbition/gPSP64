@@ -100,6 +100,7 @@ void state_loaded(void)
   fastmem_vram_watch();
 #endif
   reg[OAM_UPDATED] = reg[PAL_UPDATED] = 1;
+  reg[PAL_NOTES] = 99;
   reg[VRAM_DIRTY] = 0x3F;
   reg[VRAM_TOUCHED] = reg[PAL_TOUCHED] = reg[OAM_TOUCHED] = 0;
 }

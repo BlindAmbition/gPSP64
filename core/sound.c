@@ -486,7 +486,8 @@ u32 gbc_sound_master_volume;
 /* Square and wave channels. The volume only changes with the 256 Hz ticks, so the output values are worked out once
  * per tick, and in between it is one table look-up a sample. */
 static s32 psg_pair[64];
-static void psg_volumes(const s8 *data, u32 length, s32 volume_left, s32 volume_right, u32 sides)
+static s32 psg_heard;                                   /* 0: all of them are 0. Many games leave channels on without any volume */
+static NOINLINE void psg_volumes(const s8 *data, u32 length, s32 volume_left, s32 volume_right, u32 sides)
 {
   u32 i;
   if (length == 4)                                      /* sums of two noise values */
@@ -494,13 +495,24 @@ static void psg_volumes(const s8 *data, u32 length, s32 volume_left, s32 volume_
     volume_left >>= 1;
     volume_right >>= 1;
   }
+  if (!(sides & GBC_SOUND_LEFT))
+    volume_left = 0;
+  if (!(sides & GBC_SOUND_RIGHT))
+    volume_right = 0;
+  psg_heard = volume_left | volume_right;
+  if (!psg_heard)
+    return;
   for (i = 0; i < length; i++)
-    psg_pair[i] = (sides & GBC_SOUND_LEFT ? ((data[i] * volume_left + (1 << 17)) >> 18) * 65536 : 0) +
-                  (sides & GBC_SOUND_RIGHT ? (data[i] * volume_right + (1 << 17)) >> 18 : 0);
+    psg_pair[i] = ((data[i] * volume_left + (1 << 17)) >> 18) * 65536 + ((data[i] * volume_right + (1 << 17)) >> 18);
 }
-static u32 psg_samples(u32 at, u32 *index, u32 step, u32 mask, u32 n)
+static NOINLINE u32 psg_samples(u32 at, u32 *index, u32 step, u32 mask, u32 n)
 {
   u32 i = *index;
+  if (!psg_heard)
+  {
+    *index = i + step * n;
+    return at + n;
+  }
   while (n)
   {
     u32 m = MIN(n, PAIRS_MASK + 1 - (at & PAIRS_MASK));
@@ -513,10 +525,26 @@ static u32 psg_samples(u32 at, u32 *index, u32 step, u32 mask, u32 n)
   *index = i;
   return at;
 }
+/* Noise without any volume: only its place in the row of bits */
+static NOINLINE u32 psg_quiet(u32 at, u32 *index, u32 step, u32 wrap, u32 n)
+{
+  while (n)                                             /* wrap is less than 2^31, so there is room for that many */
+  {
+    u32 m = MIN(n, step ? 0x7FFFFFFF / step : n);
+    if (!m)
+      m = 1;
+    *index = (*index + step * m) % wrap;
+    n -= m;
+    at += m;
+  }
+  return at;
+}
 /* Noise: a long row of bits, each for the highest or the lowest value */
-static u32 psg_noise(u32 at, u32 *index, u32 step, const u32 *bits, u32 wrap, u32 n)
+static NOINLINE u32 psg_noise(u32 at, u32 *index, u32 step, const u32 *bits, u32 wrap, u32 n)
 {
   u32 i = *index;
+  if (!psg_heard)
+    return psg_quiet(at, index, step, wrap, n);
   while (n)
   {
     u32 m = MIN(n, PAIRS_MASK + 1 - (at & PAIRS_MASK));
@@ -537,9 +565,11 @@ static u32 psg_noise(u32 at, u32 *index, u32 step, const u32 *bits, u32 wrap, u3
 
 /* Noise that changes more often than there are output samples: the average of two looks a sample. The GBA puts out 65536
  * values a second; with one look, all of the hiss above 16 kHz would come back as louder hiss below. */
-static u32 psg_fast_noise(u32 at, u32 *index, u32 step, const u32 *bits, u32 wrap, u32 n)
+static NOINLINE u32 psg_fast_noise(u32 at, u32 *index, u32 step, const u32 *bits, u32 wrap, u32 n)
 {
   u32 i = *index;
+  if (!psg_heard)
+    return psg_quiet(at, index, step, wrap, n);
   while (n)
   {
     u32 m = MIN(n, PAIRS_MASK + 1 - (at & PAIRS_MASK));
@@ -574,7 +604,7 @@ static u32 psg_fast_noise(u32 at, u32 *index, u32 step, const u32 *bits, u32 wra
     draw;                                                                     \
     i += run_;                                                                \
     tick_counter += gbc_sound_tick_step * (run_ - 1);                         \
-    if(after(buffer_index, pairs_end))                                        \
+    if(psg_heard && after(buffer_index, pairs_end))                           \
       pairs_end = buffer_index;                                               \
     update_tone_counters(envelope_op, sweep_op);                              \
     if(volume_left != was_left_ || volume_right != was_right_)                \
@@ -969,7 +999,7 @@ static NOINLINE void mix_all(s16 *out, u32 n, direct_sound_struct *l, direct_sou
 /* The finished frames. The last 256 stay until the next time: not everybody may be there yet. */
 u32 sound_read_samples(s16 *out, u32 frames)
 {
-  direct_sound_struct *a = &direct_sound_channel[0], *b = &direct_sound_channel[1];
+  direct_sound_struct *a = &direct_sound_channel[0], *b = &direct_sound_channel[1], *one, *other;
   u32 n = gbc_sound_buffer_index - read_at, end, i;
   bool gbc = after(pairs_end, read_at);
 
@@ -986,6 +1016,30 @@ u32 sound_read_samples(s16 *out, u32 frames)
       mix_all(out, n, l, r);
     else
       mix_two(out, n, l, r);
+  }
+  /* Or only one of them is heard, on both sides (Mario Kart) */
+  else if (sound_on == 1 && (one = a->status ? a : b)->status == DIRECT_SOUND_LEFTRIGHT && !(other = one == a ? b : a)->status &&
+           one->at == read_at && one->step && !after(loose_end, read_at) &&
+           (u32)((one->frac + (u64)(n - 1) * one->step) >> 24) < one->fifo_base - one->used)
+  {
+    u32 was = one->used;
+    bool follows = other->at == read_at && other->frac == one->frac && other->step == one->step && other->fifo_base - other->used == one->fifo_base - was;
+    if (gbc)
+      mix_all(out, n, one, one);
+    else
+      mix_two(out, n, one, one);
+    one->at = end;
+    if (follows)
+    {
+      other->at = end;
+      other->frac = one->frac;
+      other->used += one->used - was;
+    }
+    else
+    {
+      if (after(read_at, other->at)) other->at = read_at;
+      sound_loose(other, end);
+    }
   }
   else
   {

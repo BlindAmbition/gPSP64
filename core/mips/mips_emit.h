@@ -2618,6 +2618,19 @@ static void emit_palette_hdl(
     generate_branch_patch_conditional(other, translation_ptr);
   }
   emit_first_write_check(PAL_TOUCHED, tmemst[memop_number][5]);
+  // PAL_NOTED() in cpu.h
+  mips_emit_lw(reg_temp, reg_base, PAL_NOTES * 4);
+  mips_emit_andi(reg_a0, reg_temp, 7);
+  mips_emit_addiu(reg_temp, reg_temp, 1);
+  mips_emit_sw(reg_temp, reg_base, PAL_NOTES * 4);
+  mips_emit_sll(reg_a0, reg_a0, 2);
+  mips_emit_addu(reg_a0, reg_a0, reg_base);
+  if (size == 2) {
+    mips_emit_ori(reg_temp, reg_rv, 0x8000);
+  } else {
+    mips_emit_andi(reg_temp, reg_rv, 0x3FE);
+  }
+  mips_emit_sw(reg_temp, reg_a0, PAL_NOTE * 4);
   if (size == 0) {
     double_byte(reg_a1, reg_temp);    // value = value | (value << 8)
   }

@@ -11,6 +11,7 @@ unsigned short *gfx_plain(void);            /* that one, always */
 int gfx_finished(void);                     /* is it? */
 extern char gfx_trouble[3][32];             /* not empty: the RDP or the RSP has stopped, the CPU draws everything */
 void gfx_lines(unsigned int y0, unsigned int y1);   /* several lines, all with the current registers */
+int gfx_rows(unsigned int y0, unsigned int y1, const unsigned int *row, unsigned int words);     /* or with the next row of a table for each one */
 void gfx_flush(void);                       /* everything recorded so far goes to the RDP */
 void gfx_wait(void);                        /* until the RDP is done */
 extern int gfx_drawn;                       /* set when it was, with everything up to then */
@@ -22,6 +23,7 @@ extern unsigned int gfx_list[];
 unsigned int gfx_lend(void);                /* gfx_list and gfx_behind for something else, between two frames */
 void gfx_given_back(void);
 void gfx_release(void);                     /* video memory is about to change: finish everything recorded */
+int gfx_unseen(unsigned int from, unsigned int bytes);          /* not needed for this part of it: nothing recorded shows it */
 extern unsigned short *gfx_check;           /* tests: gpSP's renderer draws the whole frame here as well */
 extern int gfx_skip;                        /* set: this frame is not drawn at all */
 extern int gfx_enabled;                     /* 0: gpSP's own renderer draws everything */

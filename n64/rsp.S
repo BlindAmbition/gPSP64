@@ -1260,4 +1260,11 @@ get_part:
     subu  tn, tn, t1
 1:  jr    link
     nop
+# These five words have to be the last ones of the 4 KB. The other program, n64/ground.S, loads everything before them, this one, and jumps here.
+reload:
+    mfc0  at, $6
+    bnez  at, reload
+    nop
+    b     rsp_code
+    nop
 rsp_code_end:

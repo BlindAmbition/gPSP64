@@ -1071,7 +1071,7 @@ defobj(code_map)                       # CODE_MAP in mips_fast.h
 defsymbl(rom_translation_cache)
   .space ROM_TRANSLATION_CACHE_SIZE
 #ifdef N64
-  .space 0x1DA0                    # see link.ld
+  .space 0x2F20                    # see link.ld
 #endif
 defsymbl(ram_translation_cache)
   .space RAM_TRANSLATION_CACHE_SIZE

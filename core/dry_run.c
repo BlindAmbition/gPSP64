@@ -30,6 +30,7 @@ static u32 dry_time;                            /* cycles, counted like the tran
 enum { LINE_READ, LINE_CALC, LINE_SHIFT, LINE_MULTIPLY, LINE_LOAD, LINE_STORE, LINE_WAY };
 typedef struct { u8 kind, what, a, b; u32 va, vb; } line_op;    /* a, b: the step whose result it is, from 1; 0: the number va, vb */
 #define LINE_OPS 40
+#define TO_COLOUR 255                           /* LINE_STORE: not to this register, but to colour vb of the palette */
 #define JUNK 255                                /* the flags have gone into this number: good for nothing but putting them back */
 static line_op line_ops[LINE_OPS];
 static u32 line_steps;
@@ -200,6 +201,20 @@ static bool dry_store(u32 address, u32 size, u32 value, u32 ta, u32 tag)
     }
     dry_ime = value & 1;
     return address == 0x04000208;
+  }
+  if (address >> 24 == 5 && size > 1)           /* a colour, or two */
+  {
+    if (!line_note(LINE_STORE, TO_COLOUR, tag, value, 0, (address & 0x3FF) >> 1))
+      return false;
+    if (size == 2)
+      return true;
+    if (tag)
+    {
+      if (!line_note(LINE_SHIFT, 1, tag, value, 0, 16))
+        return false;
+      tag = line_steps;
+    }
+    return line_note(LINE_STORE, TO_COLOUR, tag, value >> 16, 0, ((address & 0x3FF) >> 1) + 1);
   }
   if (address >> 25 != 1)
     return false;
@@ -938,7 +953,7 @@ static u32 ways_next, ways_vain;
 static bool way_take(const line_way_through *w)
 {
   u32 result[LINE_OPS + 1], i, stores = 0;
-  struct { u32 to, value; } store[LINE_OPS];
+  struct { u32 to, value, colour; } store[LINE_OPS];
   const line_op *o = w->op;
   for (i = 1; i <= w->steps; i++, o++)
   {
@@ -960,6 +975,7 @@ static bool way_take(const line_way_through *w)
         break;
       case LINE_STORE:
         store[stores].to = o->what;
+        store[stores].colour = o->vb;
         store[stores++].value = a & 0xFFFF;
         break;
       default:
@@ -972,6 +988,19 @@ static bool way_take(const line_way_through *w)
   {
     static const u16 masks[11] = { ~0, ~0, ~0, ~0, 0x3F3F, 0x3F3F, ~0, ~0, 0x3FFF, 0x1F1F, 0x1F };        /* from WIN0H on, as in write_io_now */
     u32 to = store[i].to, value = store[i].value, scroll = to < 0x10;
+    if (to == TO_COLOUR)
+    {
+      u32 at = store[i].colour * 2;
+      if (readaddress16(palette_ram, at) == value)
+        continue;
+      if (line_now < 160 && !calls_dma)
+        record_lines(line_now + 1);
+      reg[PAL_UPDATED] = 1;
+      PAL_NOTED(at);
+      address16(palette_ram, at) = eswap16(value);
+      palette_ram_converted[at >> 1] = convert_palette(value);
+      continue;
+    }
     if (scroll)
       value &= 0x1FF;
     else

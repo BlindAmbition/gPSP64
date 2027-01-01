@@ -6,14 +6,16 @@ BUILD is the folder with the program that the traces are from. A trace comes fro
   CM_RUNS=/tmp/walk.runs python3 tests/compare.py GAME.gba 904 --dynarec ... --profile 900-904
 WEIGHT says how much a scene matters. The search (order.cc) takes some minutes; ROUNDS=n (3) and SEED=n change how it goes.
 
-order.py BUILD                          without traces: the same places as now, packed again because some functions have another size than before."""
+order.py BUILD                          without traces: the same places as now, packed again because some functions have another size than before.
+order.py BUILD,BUILD2 ...               with the larger one of two sizes: so that the program for players (made with only UNORDERED=1) fits as well"""
 import os
 import re
 import subprocess
 import sys
 import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-build, traces = sys.argv[1], sys.argv[2:]
+builds, traces = sys.argv[1].split(','), sys.argv[2:]
+build = builds[0]
 tmp = tempfile.mkdtemp()
 PAGE, SLACK = 16384, 96
 
@@ -23,6 +25,12 @@ for line in open(f'{build}/player.map'):
     m = re.match(r'^\s*([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+(\d+)\s+(\S+):\((\.text\S*|\.boot)\)\s*$', line)
     if m and int(m[3], 16):
         units[m[5].split('/')[-1] + ':' + m[6]] = (int(m[1], 16), int(m[3], 16))
+for other in builds[1:]:
+    for line in open(f'{other}/player.map'):
+        m = re.match(r'^\s*([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+(\d+)\s+(\S+):\((\.text\S*|\.boot)\)\s*$', line)
+        name = m and m[5].split('/')[-1] + ':' + m[6]
+        if name in units and int(m[3], 16) > units[name][1]:
+            units[name] = (units[name][0], int(m[3], 16))
 symbols = {l.split()[2]: int(l.split()[0], 16) for l in subprocess.run(['llvm-nm', f'{build}/player.elf'], capture_output=True, text=True).stdout.splitlines() if len(l.split()) == 3}
 rom, ram = symbols['rom_translation_cache'], symbols['ram_translation_cache']
 units['jit:rom'], units['jit:ram'] = (rom, (ram - rom) & ~0x3FFF), (ram, 0x40000)

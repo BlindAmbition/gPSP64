@@ -1089,6 +1089,14 @@ static cpu_alert_type trigger_dma(u32 dma_number, u32 value)
         cpu_alert_type ret = dma_transfer(dma_number, &dma_cycles);
         if (!dma_cycles)
           return ret;
+#ifdef LAZY_EVENTS
+        /* Nothing is due before it is over: then only the time passes. Pokemon Pinball has 70 of these in a frame */
+        if (!(ret & CPU_ALERT_IRQ) && reg[CPU_HALT_STATE] == CPU_ACTIVE && (s32)reg[CYCLES_LEFT] > dma_cycles)
+        {
+          reg[CYCLES_LEFT] -= dma_cycles;
+          return ret;
+        }
+#endif
         // Sleep CPU for N cycles and return HALT as side effect (so it does).
         reg[CPU_HALT_STATE] = CPU_DMA;
         reg[REG_SLEEP_CYCLES] = 0x80000000 | (u32)dma_cycles;
@@ -1140,7 +1148,8 @@ cpu_alert_type function_cc write_io_register16(u32 address, u32 value)
   if (kind & 1)
   {
     bool scroll = ioreg >= REG_BG0HOFS && ioreg <= REG_BG3VOFS;
-    if (scroll && (value & 0x1FF) == (u32)(read_ioreg(ioreg) & 0x1FF))
+    if (scroll ? (value & 0x1FF) == (u32)(read_ioreg(ioreg) & 0x1FF) :
+        ioreg >= REG_WIN0H && (value & 0xFFFF) == (u32)read_ioreg(ioreg) && !video_late)
       return CPU_ALERT_NONE;            /* nothing new */
     video_catch_up();
     video_dirty |= scroll ? 1 : ioreg == REG_WIN0H || ioreg == REG_WIN1H ? 4 :
@@ -1430,6 +1439,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
 {                                                                             \
   PAL_CHANGES();                                                              \
   u32 aladdr = address & ~1U;                                                 \
+  PAL_NOTED(aladdr);                                                          \
   u16 val16 = (value << 8) | value;                                           \
   address16(palette_ram, aladdr) = eswap16(val16);                            \
   palette_ram_converted[aladdr >> 1] = convert_palette(val16);                \
@@ -1439,6 +1449,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
 {                                                                             \
   PAL_CHANGES();                                                              \
   u32 palette_address = address;                                              \
+  PAL_NOTED(palette_address);                                                 \
   address16(palette_ram, palette_address) = eswap16(value);                   \
   value = convert_palette(value);                                             \
   palette_ram_converted[palette_address >> 1] = value;                        \
@@ -1448,6 +1459,7 @@ cpu_alert_type function_cc write_io_register32(u32 address, u32 value)
 {                                                                             \
   PAL_CHANGES();                                                              \
   u32 palette_address = address;                                              \
+  PAL_NOTED(palette_address | 0x8000);                                        \
   u32 value_high = value >> 16;                                               \
   u32 value_low = value & 0xFFFF;                                             \
   address32(palette_ram, palette_address) = eswap32(value);                   \
@@ -1466,6 +1478,7 @@ void colours_again(void)
   for (i = 0; i < 512; i++)
     palette_ram_converted[i] = convert_palette(readaddress16(palette_ram, i * 2));
   reg[PAL_UPDATED] = 1;
+  reg[PAL_NOTES] = 99;
 }
 #endif
 
@@ -2484,6 +2497,29 @@ static cpu_alert_type dma_transfer_copy(
   return CPU_ALERT_NONE;
 }
 
+/* The usual case: plain memory, both sides going up. Large pieces at a time, and a palette or a sprite table that is the same as before changes nothing. */
+static u32 copy_piece(u32 from, u32 to, u32 mode, u32 left);
+static u32 dma_plain(dma_transfer_type *d, u32 from, u32 to)
+{
+  u32 wide = d->length_type == DMA_32BIT, shift = 1 + wide, left = d->length, n;
+  while (left && (n = copy_piece(from, to, wide << 26, left)))
+  {
+    from += n << shift;
+    to += n << shift;
+    left -= n;
+  }
+  n = d->length - left;
+  if (n)
+  {
+    u32 last = to - (1 << shift);
+    dma_bus_val = wide ? read_memory32(last) : read_memory16(last);
+    d->source_address = from;
+    if (d->dest_direction == DMA_INCREMENT)
+      d->dest_address = to;
+  }
+  return n;
+}
+
 cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
 {
   dma_transfer_type *dmach = &dma[dma_chan];
@@ -2506,7 +2542,16 @@ cpu_alert_type dma_transfer(unsigned dma_chan, int *usedcycles)
   dma_region_type dst_reg1 = dma_region_map[dst_end >> 24];
 
   if (src_reg0 == src_reg1 && dst_reg0 == dst_reg1)
-    ret = dma_transfer_copy(dmach, src_ptr, dst_ptr, byte_length >> tfsizes);
+  {
+    u32 n = 0;
+#ifdef N64
+    if (dmach->length >= 16 && dmach->source_direction == DMA_INCREMENT && (dmach->dest_direction == DMA_INCREMENT || dmach->dest_direction == DMA_RELOAD) &&
+        src_ptr >> 24 != 4 && dst_ptr >> 24 != 4)
+      n = dma_plain(dmach, src_ptr, dst_ptr);
+#endif
+    if (n < dmach->length)
+      ret = dma_transfer_copy(dmach, src_ptr + (n << tfsizes), dst_ptr + (n << tfsizes), dmach->length - n);
+  }
   else if (src_reg0 == src_reg1) {
     // Source stays within the region, dest crosses over
     u32 blen0 = dma_stride[dmach->dest_direction] < 0 ?
@@ -2706,7 +2751,10 @@ static void copy_table(u32 region, u32 to, const u8 *from, u32 n, u32 wide, u32 
     if (v == (wide ? address32(table, to) : address16(table, to)))
       continue;
     if (region == 5)
+    {
       PAL_CHANGES();
+      PAL_NOTED(to | wide << 15);
+    }
     else
       OAM_CHANGES();
     if (wide) address32(table, to) = v; else address16(table, to) = v;
@@ -2753,7 +2801,8 @@ static u32 copy_piece(u32 from, u32 to, u32 mode, u32 left)
   else if (region == 6)
   {
     u8 *there = memory_map_read[to >> 15] + at;
-    VRAM_CHANGES();
+    if (!video_unseen_write(there - vram, left << shift))
+      VRAM_CHANGES();
     VRAM_CHANGED(there - vram);
     VRAM_CHANGED(there - vram + (left << shift) - 1);         /* not more than 32 KB, so these are all the pieces */
     copy_plain(there, source, left, wide, fill);

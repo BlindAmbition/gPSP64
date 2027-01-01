@@ -364,7 +364,7 @@ bool fastmem_code_in(u32 address, u32 bytes);
 #endif
 
 extern u32 reg[64];
-extern u32 video_dirty;
+extern u32 video_dirty, video_late;
 void dma_sound(unsigned dma_chan, u32 channel, int *usedcycles);
 u32 native_copy(void);
 u32 swi_copy(u32 number);

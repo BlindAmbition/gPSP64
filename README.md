@@ -75,7 +75,9 @@ Games keep their full speed first. When a scene is too much for the console, pic
 It has been played on an Analogue 3D with an EverDrive 64 X7. **It has not been tried on an original Nintendo 64 yet**, and with a SummerCart64 only in an emulator. Tried on the console so far:
 
 * *Pokémon* games, *Pokémon Crystal Advance Redux* (a FireRed hack of 32 MB) and *Pokémon Mystery Dungeon: Red Rescue Team* among them, run at full speed.
-* *Mario Kart: Super Circuit* is one of the hardest games for it. At the console's original clocks it has 60 FPS in the menus and 30 to 45 in races, at full speed. (Measured in a test emulator at the speed of that console.) With the console overclocked ("Unleashed"), a race was at 60 FPS.
+* *Mario Kart: Super Circuit* was at full speed with version 1.0, but dropped to about 25 FPS at times in races at the console's original clocks. Overclocked ("Unleashed"), a race was at 60 FPS.
+
+Newer versions are faster, but so far only measured in a test emulator at the speed of an original console. (The real one can be a little slower.) Races in *Mario Kart* have 56 to 60 FPS there, *F-Zero: Maximum Velocity* 41 to 60, the levels of *Yoshi's Island: Super Mario Advance 3* and *Pokémon Pinball: Ruby & Sapphire* 60, all at full speed.
 
 Known so far:
 

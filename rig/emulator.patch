@@ -458,10 +458,10 @@ index 31e0d4b..016701b 100644
  		LL(r4300, op);
  		break;
 diff --git a/mupen64plus-core/src/device/r4300/r4300_core.c b/mupen64plus-core/src/device/r4300/r4300_core.c
-index 1971c8b..9112ee1 100644
+index 1971c8b..88a8fbe 100644
 --- a/mupen64plus-core/src/device/r4300/r4300_core.c
 +++ b/mupen64plus-core/src/device/r4300/r4300_core.c
-@@ -362,17 +362,337 @@ uint32_t *fast_mem_access(struct r4300_core* r4300, uint32_t address)
+@@ -362,17 +362,343 @@ uint32_t *fast_mem_access(struct r4300_core* r4300, uint32_t address)
      return mem_base_u32(r4300->mem->base, address);
  }
  
@@ -527,6 +527,12 @@ index 1971c8b..9112ee1 100644
 +    int mem = o >= 32 && o != 47, load = (o >= 32 && o < 40) || o == 55 || o == 26 || o == 27, c = 1;
 +    if (!cm_on) return;
 +    cm_pc = pc; cm_ins++;
++    {   /* CM_PROF_AT=from-to: seconds of the program's time, for programs without marks */
++        static uint64_t pa, pb; static int pk = -1;
++        if (pk < 0) { double x = 0, y = 0; const char* e = getenv("CM_PROF_AT"); pk = e && sscanf(e, "%lf-%lf", &x, &y) == 2; if (pk) cm_profiling = 0; pa = (uint64_t)(x * 93750000); pb = (uint64_t)(y * 93750000); }
++        if (pk == 1 && cm_cyc >= pa) { cm_profiling = 1; pk = 2; fprintf(stderr, "profile: on\n"); }
++        if (pk == 2 && cm_cyc >= pb) { cm_profiling = 0; pk = 0; fprintf(stderr, "profile: off\n"); }
++    }
 +    if (cm_runs_on) {
 +        if (cm_run[1] && pc == cm_run[0] + cm_run[1] * 4) cm_run[1]++;
 +        else { cm_run_end(); cm_run[0] = pc; cm_run[1] = 1; }
@@ -799,7 +805,7 @@ index 1971c8b..9112ee1 100644
  
          /* Aleck64: the arcade bus answers physicals >= 0x80000000 unmasked */
          if (g_aleck64_enabled && address >= UINT32_C(0x80000000)) {
-@@ -392,6 +712,8 @@ int r4300_read_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t
+@@ -392,6 +718,8 @@ int r4300_read_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t
  int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_t* value)
  {
      uint32_t w[2];
@@ -808,7 +814,7 @@ index 1971c8b..9112ee1 100644
  
      /* XXX: unaligned dword accesses should trigger a address error,
       * but inaccurate timing of the core can lead to unaligned address on reset
-@@ -401,10 +723,12 @@ int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_
+@@ -401,10 +729,12 @@ int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_
      }
  
      if ((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000)) {
@@ -821,7 +827,7 @@ index 1971c8b..9112ee1 100644
  
          /* Aleck64: the arcade bus answers physicals >= 0x80000000 unmasked */
          if (g_aleck64_enabled && address >= UINT32_C(0x80000000)) {
-@@ -435,14 +759,18 @@ int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_
+@@ -435,14 +765,18 @@ int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_
   */
  int r4300_write_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t value, uint32_t mask)
  {
@@ -840,7 +846,7 @@ index 1971c8b..9112ee1 100644
  
          /* Aleck64: the arcade bus answers physicals >= 0x80000000 unmasked */
          if (g_aleck64_enabled && address >= UINT32_C(0x80000000)) {
-@@ -465,6 +793,8 @@ int r4300_write_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_
+@@ -465,6 +799,8 @@ int r4300_write_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_
  /* Write aligned dword to memory */
  int r4300_write_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_t value, uint64_t mask)
  {
@@ -849,7 +855,7 @@ index 1971c8b..9112ee1 100644
      /* XXX: unaligned dword accesses should trigger a address error,
       * but inaccurate timing of the core can lead to unaligned address on reset
       * so just emit a warning and keep going */
-@@ -474,12 +804,14 @@ int r4300_write_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64
+@@ -474,12 +810,14 @@ int r4300_write_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64
  
      if ((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000)) {
  
@@ -1220,10 +1226,10 @@ index 8c5a3d4..04f8b70 100644
     analogX = input_cb(Control, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
     analogY = input_cb(Control, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
 diff --git a/mupen64plus-core/src/plugin/plugin.c b/mupen64plus-core/src/plugin/plugin.c
-index 7d1e1f9..0f6b823 100644
+index 7d1e1f9..edc4f31 100644
 --- a/mupen64plus-core/src/plugin/plugin.c
 +++ b/mupen64plus-core/src/plugin/plugin.c
-@@ -148,10 +148,154 @@ static void rsp_plugin_process_dlist(void)
+@@ -148,10 +148,249 @@ static void rsp_plugin_process_dlist(void)
      gfx.processDList();
  }
  
@@ -1269,6 +1275,80 @@ index 7d1e1f9..0f6b823 100644
 +    if (mi->regs[MI_INTR_REG] & mi->regs[MI_INTR_MASK_REG] & MI_INTR_DP) raise_maskable_interrupt(mi->r4300, CP0_CAUSE_IP2);
 +    return 1;
 +}
++/* RCP_US=auto: the RSP takes as long as RSP_STAT would say (with RSP_LATE=100), and the RDP as long as tests/rdptime.py says for a Nintendo 64. The RSP's
++ * work is done at once, but the CPU does not see that before it is due; the RDP's is done when it is due. */
++int rcp_auto;
++uint32_t rcp_cost_at;
++static uint32_t rcp_rdp_free;
++static double rcp_cost;
++extern unsigned long long cm_last_clocks;
++static double rcp_line(int n, int cyc, int z, int zw, int read, int width)
++{
++    static const double plain[2] = { .225, .02 }, rd[2] = { .6, .035 }, zz[2] = { .84, .0455 }, zc[2] = { .6, .0432 }, zr[2] = { 1.02, .0476 };
++    const double* k = (z || zw) && read ? zr : zw ? zz : z ? zc : read ? rd : plain;
++    double a = k[0], b = k[1];
++    if (cyc >= 2) return cyc == 3 ? .2 + .0088 * n : .26 + .0072 * n;
++    if (width < 1024) { a -= .13; b -= .0014; }
++    if (cyc == 1) { a += .05; if (b < .034) b = .034; }
++    return a + b * n;
++}
++/* microseconds for the commands from rcp_cost_at up to `end` */
++static void rcp_cost_add(uint32_t start, uint32_t end)
++{
++    static int cyc, z, zw, rd, width = 240, texel = 8, left;
++    static uint32_t tri[8];
++    static double x0, y0, x1 = 1024, y1 = 1024;
++    const uint32_t* ram = g_dev.rdram.dram;
++    if (rcp_cost_at < start || rcp_cost_at > end) rcp_cost_at = start;
++    for (; rcp_cost_at < end; rcp_cost_at += 8)
++    {
++        uint32_t a = ram[(rcp_cost_at & 0x7FFFFF) / 4], b = ram[(rcp_cost_at & 0x7FFFFF) / 4 + 1], op = a >> 24 & 63;
++        if (left)
++        {
++            int at = 12 - left--;
++            if (at < 4) { tri[at * 2] = a; tri[at * 2 + 1] = b; }
++            if (at == 3)
++            {
++#define S14(v) ((((int)((v) & 0x3FFF) ^ 0x2000) - 0x2000) / 4.)
++                double yl = S14(tri[0]), ym = S14(tri[1] >> 16), yh = S14(tri[1]), y;
++                double xl = (int)tri[2] / 65536., dl = (int)tri[3] / 65536., xh = (int)tri[4] / 65536., dh = (int)tri[5] / 65536., xm = (int)tri[6] / 65536., dm = (int)tri[7] / 65536.;
++                double first = (int)yh;
++                rcp_cost += .5;
++                for (y = (first > y0 ? first : y0) + .5; y < yl && y < y1; y++)
++                {
++                    double h = xh + dh * (y - first), o = y < ym ? xm + dm * (y - first) : xl + dl * (y - ym), lo = h < o ? h : o, hi = h < o ? o : h;
++                    if (y < yh) continue;
++                    if (lo < x0) lo = x0;
++                    if (hi > x1) hi = x1;
++                    if (hi > lo) rcp_cost += rcp_line((int)(hi - lo + .5), cyc, z, zw, rd, width);
++                }
++            }
++            continue;
++        }
++        if (op >= 8 && op <= 15) { tri[0] = a; tri[1] = b; left = 11; }
++        else if (op == 0x24 || op == 0x25 || op == 0x36)
++        {
++            double l = (b >> 12 & 0xFFF) / 4., r = (a >> 12 & 0xFFF) / 4. + (cyc >= 2), u = (b & 0xFFF) / 4., d = (a & 0xFFF) / 4. + (cyc >= 2);
++            if (op != 0x36) rcp_cost_at += 8;
++            if (l < x0) l = x0;
++            if (r > x1) r = x1;
++            if (u < y0) u = y0;
++            if (d > y1) d = y1;
++            if (r > l && d > u) rcp_cost += (int)(d - u + .99) * rcp_line((int)(r - l), cyc, z, zw, rd, width);
++        }
++        else if (op == 0x30) rcp_cost += 1.6;
++        else if (op == 0x33 || op == 0x34)
++        {
++            int n = op == 0x33 ? 1 : (int)(b >> 2 & 0x3FF) - (int)(a >> 2 & 0x3FF) + 1;
++            double size = op == 0x33 ? ((int)(b >> 12 & 0xFFF) - (int)(a >> 12 & 0xFFF) + 1) * 2 : ((int)(b >> 14 & 0x3FF) - (int)(a >> 14 & 0x3FF) + 1) * n * (texel / 8.);
++            rcp_cost += .3 + (op == 0x34 ? n : 0) * .29 + size * .0081;
++        }
++        else if (op == 0x2D) { x0 = (a >> 12 & 0xFFF) / 4.; y0 = (a & 0xFFF) / 4.; x1 = (b >> 12 & 0xFFF) / 4.; y1 = (b & 0xFFF) / 4.; }
++        else if (op == 0x2F) { cyc = a >> 20 & 3; z = b >> 4 & 1; zw = b >> 5 & 1; rd = b >> 6 & 1; if (cyc >= 2) z = zw = rd = 0; }
++        else if (op == 0x3F) width = (a & 0x3FF) + 1;
++        else if (op == 0x3D) texel = 4 << (a >> 19 & 3);
++    }
++}
 +static void rcp_rsp_run(void)
 +{
 +    struct rsp_core* sp = &g_dev.sp;
@@ -1293,7 +1373,8 @@ index 7d1e1f9..0f6b823 100644
 +    {
 +        const char* e = getenv("RCP_US");
 +        unsigned a = 0, b = 0;
-+        rcp_timed = e && sscanf(e, "%u,%u", &a, &b) == 2;
++        rcp_auto = e && !strncmp(e, "auto", 4);
++        rcp_timed = rcp_auto || (e && sscanf(e, "%u,%u", &a, &b) == 2);
 +        rcp_rsp_ticks = a * 47 - a / 8;
 +        rcp_rdp_ticks = b * 47 - b / 8;
 +    }
@@ -1303,6 +1384,20 @@ index 7d1e1f9..0f6b823 100644
 +        static int stop = -1, starts;                   /* RSP_STOP=n: from the start after that the RSP does nothing any more */
 +        if (stop < 0) stop = getenv("RSP_STOP") ? atoi(getenv("RSP_STOP")) : 0;
 +        if (stop && ++starts > stop) return 1;
++    }
++    if (rcp_auto)
++    {
++        uint32_t now = rcp_now(), rdp;
++        rcp_cost = 0;
++        rcp_rsp_on = 1;
++        rcp_rsp_run();
++        rcp_rsp_due = now + (uint32_t)(cm_last_clocks * .75);           /* 62.5 MHz; the counter has 46.875 */
++        rdp = ((int32_t)(rcp_rdp_free - now) > 0 && rcp_rdp_on ? rcp_rdp_free : now + 94) + (uint32_t)(rcp_cost * 46.875);
++        if ((int32_t)(rdp - rcp_rsp_due) < 47) rdp = rcp_rsp_due + 47;
++        rcp_rdp_free = rcp_rdp_due = rdp;
++        g_dev.sp.regs[SP_STATUS_REG] &= ~(SP_STATUS_HALT | SP_STATUS_BROKE);
++        rcp_alarm(rcp_rsp_due);
++        return 1;
 +    }
 +    cm_rsp_pause = 1;
 +    rcp_rsp_run();
@@ -1340,7 +1435,12 @@ index 7d1e1f9..0f6b823 100644
 +    uint32_t now;
 +    if (!rcp_rsp_on && !rcp_rdp_on) return;
 +    now = rcp_now();
-+    if (rcp_rsp_on && (int32_t)(now - rcp_rsp_due) >= 0) { rcp_rsp_on = 0; rcp_rsp_run(); }
++    if (rcp_rsp_on && (int32_t)(now - rcp_rsp_due) >= 0)
++    {
++        rcp_rsp_on = 0;
++        if (!rcp_auto) rcp_rsp_run();
++        else { g_dev.sp.regs[SP_STATUS_REG] |= SP_STATUS_HALT | SP_STATUS_BROKE; if (rcp_rdp_on) rcp_alarm(rcp_rdp_due); }
++    }
 +    if (rcp_rdp_on && !rcp_rsp_on && (int32_t)(now - rcp_rdp_due) >= 0)
 +    {
 +        uint32_t dp = mi->regs[MI_INTR_REG] & MI_INTR_DP;
@@ -1357,6 +1457,7 @@ index 7d1e1f9..0f6b823 100644
  {
 +    if (late_rcp < 0) late_read_env();
 +    if (late_rcp > 0) { rdp_late = late_rcp; return; }
++    if (rcp_auto) { rcp_cost_add(g_dev.dp.dpc_regs[DPC_START_REG], g_dev.dp.dpc_regs[DPC_END_REG]); rcp_rdp_on = 1; if (!rcp_rsp_on) rcp_alarm(rcp_rdp_due = rcp_now() + (uint32_t)(rcp_cost * 46.875)); return; }
 +    if (rcp_timed > 0) { rcp_rdp_on = 1; rcp_rdp_due = rcp_now() + rcp_rdp_ticks; rcp_alarm(rcp_rdp_due); return; }
      gfx.processRDPList();
  }
@@ -1379,10 +1480,10 @@ index 7d1e1f9..0f6b823 100644
  static void rsp_plugin_show_cfb(void)
  {
 diff --git a/mupen64plus-rsp-cxd4/su.c b/mupen64plus-rsp-cxd4/su.c
-index 934d689..ed021a1 100644
+index 934d689..efcfff8 100644
 --- a/mupen64plus-rsp-cxd4/su.c
 +++ b/mupen64plus-rsp-cxd4/su.c
-@@ -21,6 +21,101 @@
+@@ -21,6 +21,103 @@
   */
  #include "module.h"
  
@@ -1471,11 +1572,13 @@ index 934d689..ed021a1 100644
 +    cm_rdp = cm_rdp_polls = 0;
 +    if (rcp_timed > 0 || late_rcp > 0) rcp_rdp_now(); else GET_RSP_INFO(ProcessRdpList)();
 +}
++unsigned long long cm_last_clocks;
 +static void cm_end_of_run(void)
 +{
 +    if (cm_qn) { dprintf(2, "RSP_LATE: the program ends while transfers are waiting\n"); while (cm_qn) cm_front(); }
 +    if (cm_rdp) { cm_rdp = cm_rdp_polls = 0; GET_RSP_INFO(ProcessRdpList)(); }
 +    if (cm_stats) dprintf(2, "RSP %llu clocks, %llu + %llu instructions, %llu transfers, %llu bytes, %llu waits\n", cm_now - cm_run0, cm_su, cm_vu, cm_xfers, cm_bytes, cm_waits);
++    cm_last_clocks = cm_now - cm_run0;
 +    cm_run0 = cm_now; cm_su = cm_vu = cm_xfers = cm_bytes = cm_waits = 0;
 +}
 +
@@ -1484,7 +1587,7 @@ index 934d689..ed021a1 100644
  u32 inst_word;
  
  u32 SR[32];
-@@ -70,6 +165,18 @@ int MF_SP_STATUS_TIMEOUT;
+@@ -70,6 +167,18 @@ int MF_SP_STATUS_TIMEOUT;
  void SP_CP0_MF(unsigned int rt, unsigned int rd)
  {
      SR[rt] = *(CR[rd %= NUMBER_OF_CP0_REGISTERS]);
@@ -1503,7 +1606,7 @@ index 934d689..ed021a1 100644
      SR[zero] = 0x00000000;
      if (rd == 0x7) {
          if (CFG_MEND_SEMAPHORE_LOCK == 0)
-@@ -101,12 +208,14 @@ static void MT_DMA_DRAM(unsigned int rt)
+@@ -101,12 +210,14 @@ static void MT_DMA_DRAM(unsigned int rt)
  }
  static void MT_DMA_READ_LENGTH(unsigned int rt)
  {
@@ -1518,7 +1621,7 @@ index 934d689..ed021a1 100644
      *CR[0x3] = SR[rt] | 07;
      SP_DMA_WRITE();
      return;
-@@ -133,6 +242,7 @@ static void MT_SP_STATUS(unsigned int rt)
+@@ -133,6 +244,7 @@ static void MT_SP_STATUS(unsigned int rt)
      *SP_STATUS_REG |=  (!!(SR[rt] & 0x00000100) <<  6);
      *SP_STATUS_REG &= ~(!!(SR[rt] & 0x00000200) <<  7);
      *SP_STATUS_REG |=  (!!(SR[rt] & 0x00000400) <<  7); /* yield request? */
@@ -1526,7 +1629,7 @@ index 934d689..ed021a1 100644
      *SP_STATUS_REG &= ~(!!(SR[rt] & 0x00000800) <<  8);
      *SP_STATUS_REG |=  (!!(SR[rt] & 0x00001000) <<  8); /* yielded? */
      *SP_STATUS_REG &= ~(!!(SR[rt] & 0x00002000) <<  9);
-@@ -162,10 +272,12 @@ static void MT_CMD_START(unsigned int rt)
+@@ -162,10 +274,13 @@ static void MT_CMD_START(unsigned int rt)
  
      if (GET_RCP_REG(DPC_BUFBUSY_REG)) /* lock hazards not implemented */
          message("MTC0\nCMD_START");
@@ -1536,10 +1639,11 @@ index 934d689..ed021a1 100644
    = GET_RCP_REG(DPC_START_REG)
    = source;
 +    cm_dplog("START", source);
++    { extern unsigned int rcp_cost_at; rcp_cost_at = source; }
      return;
  }
  static void MT_CMD_END(unsigned int rt)
-@@ -173,8 +285,11 @@ static void MT_CMD_END(unsigned int rt)
+@@ -173,8 +288,11 @@ static void MT_CMD_END(unsigned int rt)
      if (GET_RCP_REG(DPC_BUFBUSY_REG))
          message("MTC0\nCMD_END"); /* This is just CA-related. */
      GET_RCP_REG(DPC_END_REG) = SR[rt] & 0xFFFFFFF8ul;
@@ -1551,7 +1655,7 @@ index 934d689..ed021a1 100644
      GET_RSP_INFO(ProcessRdpList)();
      return;
  }
-@@ -338,6 +453,15 @@ void SP_DMA_WRITE(void)
+@@ -338,6 +456,15 @@ void SP_DMA_WRITE(void)
      return;
  }
  
@@ -1567,7 +1671,7 @@ index 934d689..ed021a1 100644
  /*** scalar, R4000 control flow manipulation ***/
  
  static INLINE void J(u32 inst)
-@@ -2034,6 +2158,7 @@ NOINLINE void run_task(void)
+@@ -2034,6 +2161,7 @@ NOINLINE void run_task(void)
  
      PC = FIT_IMEM(GET_RCP_REG(SP_PC_REG));
      for (;;) {
@@ -1575,7 +1679,7 @@ index 934d689..ed021a1 100644
          inst_word = *(pi32)(IMEM + FIT_IMEM(PC));
  
          /* The interpreter runs a task to completion and leaves only on
-@@ -2075,10 +2200,13 @@ EX:
+@@ -2075,10 +2203,13 @@ EX:
              goto RSP_halted_CPU_exit_point; /* Only BREAK and COP0 set this. */
          SR[zero] = 0x00000000; /* already handled on per-instruction basis */
  #endif
