@@ -1,0 +1,1656 @@
+diff --git a/Makefile.common b/Makefile.common
+index f415315..496abdf 100644
+--- a/Makefile.common
++++ b/Makefile.common
+@@ -162,6 +162,7 @@ SOURCES_C += \
+ 	$(CORE_DIR)/src/device/cart/cart_rom.c \
+ 	$(CORE_DIR)/src/device/cart/cart.c \
+ 	$(CORE_DIR)/src/device/cart/is_viewer.c \
++	$(CORE_DIR)/src/device/cart/sdcart.c \
+ 
+ ifeq ($(PLATFORM_EXT), win32)
+ DYNAFLAGS += -DWIN32
+diff --git a/mupen64plus-core/src/device/cart/sdcart.c b/mupen64plus-core/src/device/cart/sdcart.c
+new file mode 100644
+index 0000000..59ad101
+--- /dev/null
++++ b/mupen64plus-core/src/device/cart/sdcart.c
+@@ -0,0 +1,255 @@
++/* SDCARD=image SDCART=x7|sc64: a flashcart with an SD card, as far as libcart uses it. Not a model of the hardware's timing.
++ * SDCARD_FRESH=1: the card has not been initialised by the cart's own menu. SDCARD_LOG=1 says what happens.
++ * SDCARD_FAIL=n: from the n-th write on, the card refuses. SDCARD_FLAKY=n: every n-th transfer goes wrong once. ROM space becomes 64 MB that the cart can write to. */
++#include "sdcart.h"
++#include "cart_rom.h"
++#include "device/device.h"
++#include "device/r4300/r4300_core.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++extern struct device g_dev;
++static FILE *card; static int kind, said, fail_from, flaky; static long transfers;
++static int hiccup(void) { return flaky && ++transfers % flaky == 0; }
++static long writes, reads;
++static uint32_t sectors;
++#define LOG(...) do { if (said) { fprintf(stderr, "SD: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
++#define BAD(...) do { fprintf(stderr, "SD RULE: " __VA_ARGS__); fputc('\n', stderr); } while (0)
++
++int sdcart_kind(void)
++{
++    static int asked;
++    if (!asked) {
++        asked = 1;
++        const char *f = getenv("SDCARD"), *c = getenv("SDCART");
++        said = getenv("SDCARD_LOG") != NULL;
++        fail_from = getenv("SDCARD_FAIL") ? atoi(getenv("SDCARD_FAIL")) : 0;
++        flaky = getenv("SDCARD_FLAKY") ? atoi(getenv("SDCARD_FLAKY")) : 0;
++        if (c) kind = !strcmp(c, "sc64") ? 2 : 1;
++        if (kind && f && *f) {
++            card = fopen(f, "r+b");
++            if (!card) { fprintf(stderr, "SD: no image %s\n", f); return kind; }
++            fseek(card, 0, SEEK_END); sectors = ftell(card) / 512;
++            fprintf(stderr, "SD: card with %u sectors, cart %d\n", sectors, kind);
++        }
++    }
++    return kind;
++}
++static int sector_get(uint32_t at, uint8_t *to)
++{
++    if (at >= sectors) { BAD("read of sector %u", at); return 0; }
++    fseek(card, (long)at * 512, SEEK_SET); reads++;
++    return fread(to, 1, 512, card) == 512;
++}
++static int sector_put(uint32_t at, const uint8_t *from)
++{
++    if (at >= sectors) { BAD("write of sector %u", at); return 0; }
++    if (fail_from && ++writes >= fail_from) { LOG("write of %u refused", at); return 0; }
++    fseek(card, (long)at * 512, SEEK_SET);
++    LOG("write %u", at);
++    int ok = fwrite(from, 1, 512, card) == 512; fflush(card);
++    return ok;
++}
++static uint8_t *rom_byte(uint32_t at) { return g_dev.cart.cart_rom.rom + ((at & 0x3ffffff) ^ 3); }
++
++/* ---------------------------------------------------------------- EverDrive X7: the SD bus, bit by bit */
++static uint32_t cfg, dma_addr, sys; static int dma_bad;
++static int open_key;
++/* command line */
++static uint8_t cmd_in[6]; static int cmd_n; static uint32_t cmd_shift = 0xFFFFFFFF;
++static uint8_t answer[64]; static int answer_bits, answer_at;
++static int app, ready_in, acmd41, silent;
++/* data lines, four bits at a time */
++enum { IDLE, READING, WRITING }; static int data_state;
++static uint8_t dq[1200]; static int dn, dat; static uint32_t dat_shift = 0xFFFFFFFF; static uint32_t lba;
++static uint8_t win[600]; static int wn, started_block; static int high;
++
++static int crc7(const uint8_t *s, int n) { int c = 0; for (int i = 0; i < n; i++) { c ^= s[i]; for (int k = 0; k < 8; k++) if ((c <<= 1) & 0x100) c ^= 0x12; } return (c & 0xFE) | 1; }
++static void crc16(const uint8_t *d, uint8_t out[8])                 /* one for each data line, bits mixed */
++{
++    uint16_t c[4] = { 0 };
++    for (int i = 0; i < 1024; i++) {
++        int nib = i & 1 ? d[i / 2] & 15 : d[i / 2] >> 4;
++        for (int l = 0; l < 4; l++) { int b = nib >> l & 1; int x = (c[l] >> 15 & 1) ^ b; c[l] <<= 1; if (x) c[l] ^= 0x1021; }
++    }
++    memset(out, 0, 8);
++    for (int i = 0; i < 16; i++) { int nib = 0; for (int l = 0; l < 4; l++) nib |= (c[l] >> (15 - i) & 1) << l; out[i / 2] |= i & 1 ? nib : nib << 4; }
++}
++static void say(const uint8_t *b, int n) { answer[0] = 0xFF; memcpy(answer + 1, b, n); answer_bits = (n + 1) * 8; answer_at = 3; }   /* five clocks late */
++static void r1(int c, uint32_t v) { uint8_t b[6] = { c, v >> 24, v >> 16, v >> 8, v, 0 }; b[5] = crc7(b, 5); say(b, 6); }
++static void queue_sector(void)
++{
++    uint8_t s[512], c[8]; int n = 0;
++    dq[n++] = 15; dq[n++] = 15; dq[n++] = 15; dq[n++] = 0;
++    if (!sector_get(lba, s)) memset(s, 0, 512);
++    crc16(s, c);
++    for (int i = 0; i < 512; i++) { dq[n++] = s[i] >> 4; dq[n++] = s[i] & 15; }
++    for (int i = 0; i < 8; i++) { dq[n++] = c[i] >> 4; dq[n++] = c[i] & 15; }
++    dq[n++] = 15;
++    dn = n; dat = 0; lba++;
++}
++static int nibble_in(void)
++{
++    if (data_state == READING && silent) return 15;
++    if (data_state == READING && dat >= dn) queue_sector();
++    if (dat < dn) return dq[dat++];
++    return 15;
++}
++static void do_cmd(void)
++{
++    int c = cmd_in[0] & 63; uint32_t a = (uint32_t)cmd_in[1] << 24 | cmd_in[2] << 16 | cmd_in[3] << 8 | cmd_in[4];
++    if (crc7(cmd_in, 5) != cmd_in[5]) { BAD("command %d with a wrong sum", c); return; }
++    int was_app = app; app = 0;
++    if (c != 12) LOG("%sCMD%d %08x", was_app ? "A" : "", c, a);
++    answer_bits = answer_at = 0;
++    uint8_t long_one[17] = { 0x3F, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1 };
++    if (was_app && c == 41) { uint8_t b[6] = { 0x3F, ++acmd41 > 3 ? 0xC0 : 0x40, 0xFF, 0x80, 0, 0xFF }; ready_in = 1; high = 1; say(b, 6); return; }
++    if (was_app && c == 6) { if (a != 2) BAD("bus width %u", a); r1(6, 0x920); return; }
++    switch (c) {
++    case 0: data_state = IDLE; acmd41 = 0; return;
++    case 8: r1(8, a & 0xFFF); return;
++    case 55: app = 1; r1(55, 0x120); return;
++    case 2: case 9: say(long_one, 17); return;
++    case 3: r1(3, 0xABCD0500); return;
++    case 7: r1(7, 0x700); return;
++    case 18: if (data_state != IDLE) BAD("CMD18 in the middle of a transfer"); lba = a; data_state = READING; dn = dat = 0; silent = hiccup(); if (silent) LOG("hiccup"); r1(18, 0x900); return;
++    case 25: if (data_state != IDLE) BAD("CMD25 in the middle of a transfer"); lba = a; data_state = WRITING; dn = dat = 0; wn = 0; started_block = 0; r1(25, 0x900); return;
++    case 12: if (data_state == IDLE) BAD("CMD12 without a transfer"); data_state = IDLE; dn = dat = 0; dq[dn++] = 0; dq[dn++] = 0; dq[dn++] = 0; r1(12, 0xB00); return;
++    }
++    BAD("unknown command %d", c);
++}
++static void nibble_out(int v)
++{
++    if (data_state != WRITING) return;
++    if (!started_block) { if (v == 0) { started_block = 1; wn = 0; } return; }
++    if (wn < 1040) { win[wn / 2] = wn & 1 ? win[wn / 2] | v : v << 4; wn++; return; }
++    uint8_t c[8]; crc16(win, c);                                /* this is the end bit */
++    int good = !memcmp(c, win + 512, 8);
++    if (!good) BAD("sector %u with a wrong sum", lba);
++    if (good && hiccup()) { LOG("write hiccup"); good = 0; }
++    if (good) good = sector_put(lba, win) ? 1 : 0;
++    lba++; started_block = 0;
++    dn = dat = 0;
++    dq[dn++] = 15; dq[dn++] = 14; dq[dn++] = 14 | (good ? 0 : 1); dq[dn++] = 14 | (good ? 1 : 0); dq[dn++] = 14 | (good ? 0 : 1); dq[dn++] = 15;
++    for (int i = 0; i < 9; i++) dq[dn++] = 14;                  /* busy */
++}
++static void x7_transfer(uint32_t reg, uint32_t v)
++{
++    int n = cfg & 15;
++    switch (reg) {
++    case 0x8020: while (n--) { int b = 1; if (answer_at < answer_bits) { b = answer[answer_at / 8] >> (7 - answer_at % 8) & 1; answer_at++; } cmd_shift = cmd_shift << 1 | b; } break;
++    case 0x8024:
++        if (n == 8) { v &= 0xFF; if (cmd_n || (v & 0xC0) == 0x40) { cmd_in[cmd_n++] = v; if (cmd_n == 6) { cmd_n = 0; do_cmd(); } } }
++        break;
++    case 0x8028: while (n--) dat_shift = dat_shift << 4 | nibble_in(); break;
++    case 0x802C: for (int k = 0; k < n; k++) nibble_out(v >> (12 - 4 * k) & 15); break;
++    }
++}
++void read_sdcart(void *opaque, uint32_t address, uint32_t *value)
++{
++    uint32_t r = address & 0xFFFF; (void)opaque;
++    g_dev.pi.regs[PI_STATUS_REG] &= ~PI_STATUS_IO_BUSY;
++    if (kind == 2) { sc64_read(address, value); return; }
++    *value = 0;
++    if (!open_key) { *value = 0xFFFFFFFF; return; }
++    switch (r) {
++    case 0x0010: *value = !card ? 0 : getenv("SDCARD_FRESH") ? 0 : 6; if (!getenv("SDCARD_FRESH")) high = 1; break;
++    case 0x0014: *value = 0xED640013; break;
++    case 0x8000: *value = sys; break;
++    case 0x8008: *value = dma_bad ? 3 : 0; dma_bad = 0; break;
++    case 0x8020: *value = cmd_shift & 0xFFFF; break;
++    case 0x8028: *value = dat_shift & 0xFFFF; break;
++    case 0x8030: *value = cfg; break;
++    default: LOG("read %08x", address);
++    }
++}
++void write_sdcart(void *opaque, uint32_t address, uint32_t value, uint32_t mask)
++{
++    uint32_t r = address & 0xFFFF; (void)opaque;
++    value &= mask;
++    if (kind == 2) { sc64_write(address, value); return; }
++    if (r == 0x8004) { open_key = (value & 0xFFFF) == 0xAA55; LOG("registers %s", open_key ? "open" : "closed"); return; }
++    if (!open_key) { BAD("write %08x to %08x while closed", value, address); return; }
++    if (!card) return;
++    switch (r) {
++    case 0x8000: sys = value; if (value & 1) BAD("SDRAM off"); break;
++    case 0x8008: dma_addr = value; break;
++    case 0x800C: {
++        if (data_state != READING) BAD("SD to cart without CMD18");
++        LOG("%u sectors from %u to cart %07x", value & 0xFFFF, lba, dma_addr);
++        if (dma_addr < 0x200000) BAD("cart write over the program: %07x", dma_addr);
++        if (value > 0xFFFF) BAD("%u sectors in one go", value);
++        for (uint32_t i = 0; i < (value & 0xFFFF); i++) { uint8_t s[512]; if (sector_get(lba++, s)) for (int k = 0; k < 512; k++) *rom_byte(dma_addr + i * 512 + k) = s[k]; }
++        dma_bad = silent;
++        dn = dat = 0;
++        break; }
++    case 0x8020: case 0x8024: case 0x8028: case 0x802C: x7_transfer(r, value); break;
++    case 0x8030: cfg = value; break;
++    default: LOG("write %08x to %08x", value, address);
++    }
++}
++
++/* ---------------------------------------------------------------- SummerCart64 */
++static uint32_t sc[2], sc_lba, sc_step, sc_sta; static int sc_open, sc_on; static uint8_t sc_buf[8192];
++void sc64_read(uint32_t address, uint32_t *value)
++{
++    *value = 0;
++    if ((address & 0xFFFF0000) != 0x1FFF0000 || !sc_open) { *value = (address & 0xFFFF) * 0x10001; return; }
++    switch (address & 0xFFFF) {
++    case 0: *value = sc_sta; break;
++    case 4: *value = sc[0]; break;
++    case 8: *value = sc[1]; break;
++    case 12: *value = 0x53437632; break;
++    }
++}
++void sc64_write(uint32_t address, uint32_t v)
++{
++    if ((address & 0xFFFF0000) != 0x1FFF0000) return;
++    uint32_t r = address & 0xFFFF;
++    if (r == 0x10) {
++        if (v == 0x5F554E4C) sc_step = 1; else if (v == 0x4F434B5F && sc_step == 1) sc_open = 1; else { sc_step = 0; if (v == 0xFFFFFFFF) sc_open = 0; }
++        return;
++    }
++    if (!sc_open) { BAD("write %08x to %08x while closed", v, address); return; }
++    if (r == 4) sc[0] = v;
++    if (r == 8) sc[1] = v;
++    if (r) return;
++    sc_sta = 0;
++    switch (v & 0xFF) {
++    case 'c': sc[1] = 0; break;
++    case 'C': break;
++    case 'i': if (sc[1] == 1) { sc_on = card != NULL; if (!sc_on) sc_sta = 0x40000000; } if (sc[1] == 0) sc_on = 0; break;
++    case 'I': sc_lba = sc[0]; break;
++    case 's': case 'S':
++        if (!sc_on) { sc_sta = 0x40000000; break; }
++        LOG("%c %u sectors, card %u, %08x", v, sc[1], sc_lba, sc[0]);
++        for (uint32_t i = 0; i < sc[1]; i++) {
++            uint8_t s[512]; uint32_t to = sc[0] + i * 512;
++            int buffer = (sc[0] & 0xFFFF0000) == 0x1FFE0000; uint8_t *b = sc_buf + (to & 0x1FFF);
++            if (!buffer && (v & 0xFF) == 's' && (to & 0x3FFFFFF) < 0x200000) BAD("cart write over the program: %08x", to);
++            if ((v & 0xFF) == 's') { if (!sector_get(sc_lba + i, s)) { sc_sta = 0x40000000; break; } for (int k = 0; k < 512; k++) if (buffer) b[k] = s[k]; else *rom_byte(to + k) = s[k]; }
++            else { for (int k = 0; k < 512; k++) s[k] = buffer ? b[k] : *rom_byte(to + k); if (!sector_put(sc_lba + i, s)) { sc_sta = 0x40000000; break; } }
++        }
++        break;
++    default: BAD("SC64 command %02x", v);
++    }
++}
++
++/* ---------------------------------------------------------------- PI DMA */
++unsigned int sdcart_dma_read(void *opaque, const uint8_t *dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
++{
++    (void)opaque;
++    if (kind == 2) { for (uint32_t i = 0; i < length; i++) sc_buf[(cart_addr + i) & 0x1FFF] = dram[(dram_addr + i) ^ 3]; return length / 8; }
++    if (cart_addr != 0x1F808200 || cfg % 16 != 4) BAD("DMA to %08x, mode %x", cart_addr, cfg);
++    for (uint32_t i = 0; i < length; i++) { uint8_t v = dram[(dram_addr + i) ^ 3]; nibble_out(v >> 4); nibble_out(v & 15); }
++    return length / 8;
++}
++unsigned int sdcart_dma_write(void *opaque, uint8_t *dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
++{
++    (void)opaque;
++    if (kind == 2) { for (uint32_t i = 0; i < length; i++) dram[(dram_addr + i) ^ 3] = sc_buf[(cart_addr + i) & 0x1FFF]; return length / 8; }
++    if (cart_addr != 0x1F808200 || cfg % 16 != 4) BAD("DMA from %08x, mode %x", cart_addr, cfg);
++    for (uint32_t i = 0; i < length; i++) { int v = nibble_in() << 4; dram[(dram_addr + i) ^ 3] = v | nibble_in(); }
++    return length / 8;
++}
+diff --git a/mupen64plus-core/src/device/cart/sdcart.h b/mupen64plus-core/src/device/cart/sdcart.h
+new file mode 100644
+index 0000000..5e6c160
+--- /dev/null
++++ b/mupen64plus-core/src/device/cart/sdcart.h
+@@ -0,0 +1,11 @@
++#ifndef SDCART_H
++#define SDCART_H
++#include <stdint.h>
++int sdcart_kind(void);
++void read_sdcart(void *opaque, uint32_t address, uint32_t *value);
++void write_sdcart(void *opaque, uint32_t address, uint32_t value, uint32_t mask);
++void sc64_read(uint32_t address, uint32_t *value);
++void sc64_write(uint32_t address, uint32_t value);
++unsigned int sdcart_dma_read(void *opaque, const uint8_t *dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
++unsigned int sdcart_dma_write(void *opaque, uint8_t *dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
++#endif
+diff --git a/mupen64plus-core/src/device/device.c b/mupen64plus-core/src/device/device.c
+index 2cbce0f..cf101db 100644
+--- a/mupen64plus-core/src/device/device.c
++++ b/mupen64plus-core/src/device/device.c
+@@ -39,6 +39,7 @@
+ #include "rcp/rsp/rsp_core.h"
+ #include "rcp/si/si_controller.h"
+ #include "rcp/vi/vi_controller.h"
++#include "cart/sdcart.h"
+ 
+ #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+ 
+@@ -63,7 +64,10 @@ static void get_pi_dma_handler(struct cart* cart, struct dd_controller* dd, uint
+     } while(0)
+ 
+     if (address >= MM_CART_ROM) {
+-        if (address >= MM_CART_DOM3) {
++        if (sdcart_kind() && address >= 0x1f800000) {
++            RW(cart, sdcart);
++        }
++        else if (address >= MM_CART_DOM3) {
+             /* 0x1fd00000 - 0x7fffffff : dom3 addr2, cart rom (Paper Mario (U)) ??? */
+             RW(cart, cart_dom3);
+         }
+@@ -130,6 +134,7 @@ void init_device(struct device* dev,
+     size_t dd_rom_size,
+     void* dd_disk, const struct storage_backend_interface* dd_idisk)
+ {
++    if (sdcart_kind()) rom_size = 0x4000000;
+     struct interrupt_handler interrupt_handlers[] = {
+         { &dev->vi,        vi_vertical_interrupt_event }, /* VI */
+         { &dev->r4300,     compare_int_handler         }, /* COMPARE */
+@@ -176,6 +181,9 @@ void init_device(struct device* dev,
+         { A(MM_IS_VIEWER, 0xfff), M64P_MEM_NOTHING, { &dev->is, RW(is_viewer) } },
+         { A(MM_CART_ROM, rom_size-1), M64P_MEM_ROM, { &dev->cart.cart_rom, RW(cart_rom) } },
+         { A(MM_PIF_MEM, 0xffff), M64P_MEM_PIF, { &dev->pif, RW(pif_mem) } },
++        { A(MM_IS_VIEWER, 0xfff), M64P_MEM_NOTHING, { &dev->is, RW(is_viewer) } },
++        { A(0x1f800000, 0xffff), M64P_MEM_NOTHING, { &dev->cart, RW(sdcart) } },
++        { A(0x1ffe0000, 0x1ffff), M64P_MEM_NOTHING, { &dev->cart, RW(sdcart) } },
+         /* Aleck64 arcade board: replaced below when an Aleck64 romset is loaded */
+         { A(0x80000000, 0x3fffffff), M64P_MEM_NOTHING, { NULL, RW(open_bus) } },
+         { A(MM_ALECK64_SDRAM, 0x7fffff), M64P_MEM_NOTHING, { NULL, RW(open_bus) } },
+@@ -207,6 +215,7 @@ void init_device(struct device* dev,
+                 &dev->r4300);
+     }
+ 
++    if (sdcart_kind() == 0) mappings[ARRAY_SIZE(mappings)-6].handler = mappings[ARRAY_SIZE(mappings)-5].handler = mappings[0].handler;
+     struct mem_handler dbg_handler = { &dev->r4300, RW(with_bp_checks) };
+ #undef A
+ #undef R
+diff --git a/mupen64plus-core/src/device/r4300/cp0.c b/mupen64plus-core/src/device/r4300/cp0.c
+index d829ec8..3feedc8 100644
+--- a/mupen64plus-core/src/device/r4300/cp0.c
++++ b/mupen64plus-core/src/device/r4300/cp0.c
+@@ -194,6 +194,7 @@ uint32_t cp0_random_index(const uint32_t* cp0_regs, unsigned int count_per_op)
+     return (cp0_regs[CP0_COUNT_REG] / count_per_op) % (32 - wired) + wired;
+ }
+ 
++extern int cm_clock(uint32_t* count);
+ void cp0_update_count(struct r4300_core* r4300)
+ {
+     struct cp0* cp0 = &r4300->cp0;
+@@ -209,6 +210,7 @@ void cp0_update_count(struct r4300_core* r4300)
+             count += (1 << r4300->cp0.count_per_op_denom_pot) - 1;
+             count >>= r4300->cp0.count_per_op_denom_pot;
+         }
++        if (cm_clock(&count)) {}                        /* CM_CLOCK=1: the time that the cost model says it took */
+         cp0_regs[CP0_COUNT_REG] += count;
+         *r4300_cp0_cycle_count(cp0) += count;
+         cp0->last_addr = *r4300_pc(r4300);
+diff --git a/mupen64plus-core/src/device/r4300/pure_interp.c b/mupen64plus-core/src/device/r4300/pure_interp.c
+index 31e0d4b..016701b 100644
+--- a/mupen64plus-core/src/device/r4300/pure_interp.c
++++ b/mupen64plus-core/src/device/r4300/pure_interp.c
+@@ -42,6 +42,27 @@
+ 
+ static void InterpretOpcode(struct r4300_core* r4300);
+ 
++#include <stdlib.h>
++#include <stdio.h>
++extern uint32_t* cm_fetch(struct r4300_core*, uint32_t);
++static int real_slots(void)
++{
++    static int on = -1;
++    if (on < 0) on = getenv("REAL_SLOTS") != NULL;
++    return on;
++}
++static int slot_is_jump(struct r4300_core* r4300)       /* only j, which is what the player under test does */
++{
++    uint32_t* op = cm_fetch(r4300, r4300->interp_PC.addr);
++    if (!op || *op >> 26 != 2) return 0;
++    { static int said; if (!said++) fprintf(stderr, "REAL_SLOTS: a jump in the slot of a branch that is taken, at %08x\n", r4300->interp_PC.addr); }
++    return 1;
++}
++static uint32_t slot_target(struct r4300_core* r4300)
++{
++    return (r4300->interp_PC.addr & UINT32_C(0xF0000000)) | (*cm_fetch(r4300, r4300->interp_PC.addr) & UINT32_C(0x3FFFFFF)) << 2;
++}
++
+ #define DECLARE_R4300
+ #define PCADDR r4300->interp_PC.addr
+ #define ADD_TO_PC(x) r4300->interp_PC.addr += x*4;
+@@ -61,6 +82,19 @@ static void InterpretOpcode(struct r4300_core* r4300);
+       { \
+         r4300->interp_PC.addr += 4; \
+         r4300->delay_slot=1; \
++        /* REAL_SLOTS=1: a jump in the delay slot of a branch that is taken has the instruction that the branch goes to as its own delay slot */ \
++        if (take_jump && real_slots() && slot_is_jump(r4300)) \
++        { \
++          uint32_t second = slot_target(r4300); \
++          r4300->interp_PC.addr = jump_target; \
++          InterpretOpcode(r4300); \
++          cp0_update_count(r4300); \
++          r4300->delay_slot=0; \
++          if (!r4300->skip_jump) r4300->interp_PC.addr = second; \
++          r4300->cp0.last_addr = r4300->interp_PC.addr; \
++          if (*r4300_cp0_cycle_count(&r4300->cp0) >= 0) gen_interrupt(r4300); \
++          return; \
++        } \
+         InterpretOpcode(r4300); \
+         cp0_update_count(r4300); \
+         r4300->delay_slot=0; \
+@@ -183,12 +217,21 @@ static int idle_delay_slot_is_nop(struct r4300_core* r4300, uint32_t address)
+ 
+ #include "mips_instructions.def"
+ 
++extern uint32_t* cm_fetch(struct r4300_core*, uint32_t); extern void cm_cost(uint32_t, uint32_t); extern void cm_op(struct r4300_core*, uint32_t, unsigned);
++static void CACHE_MODEL(struct r4300_core* r4300, uint32_t op)
++{
++	cm_op(r4300, (uint32_t)irs + (uint32_t)(int32_t)iimmediate, op >> 16 & 31);
++	ADD_TO_PC(1);
++}
+ void InterpretOpcode(struct r4300_core* r4300)
+ {
+-	uint32_t* op_address = fast_mem_access(r4300, *r4300_pc(r4300));
++	uint32_t* op_address = cm_fetch(r4300, *r4300_pc(r4300));
++	if (op_address == NULL) op_address = fast_mem_access(r4300, *r4300_pc(r4300));
+ 	if (op_address == NULL)
+ 		return;
+ 	uint32_t op = *op_address;
++	cm_cost(*r4300_pc(r4300), op);
++	{ extern void cm_rules(struct r4300_core*, uint32_t, uint32_t); cm_rules(r4300, *r4300_pc(r4300), op); }
+ 
+ 	/* r0 reads as zero: instructions that target it still run for their
+ 	 * side effects (loads, SC, traps) and their result is dropped here */
+@@ -434,7 +477,13 @@ void InterpretOpcode(struct r4300_core* r4300)
+ 		break;
+ 	case 11: /* Major opcode 11: SLTIU */
+ 		if (RT_OF(op) != 0) SLTIU(r4300, op);
+-		else                NOP(r4300, 0);
++		else {
++			extern void cm_picture(struct r4300_core*);
++			extern void cm_note(uint32_t);
++			if ((op >> 21 & 31) == 4 && (op & 0xffff) == 2000) cm_picture(r4300);
++			if ((op >> 21 & 31) == 4 && (op & 0xffff) == 2001) cm_note((uint32_t)r4300_regs(r4300)[4]);
++			NOP(r4300, 0);
++		}
+ 		break;
+ 	case 12: /* Major opcode 12: ANDI */
+ 		if (RT_OF(op) != 0) ANDI(r4300, op);
+@@ -712,7 +761,7 @@ void InterpretOpcode(struct r4300_core* r4300)
+ 	case 44: SDL(r4300, op); break;
+ 	case 45: SDR(r4300, op); break;
+ 	case 46: SWR(r4300, op); break;
+-	case 47: CACHE(r4300, op); break;
++	case 47: CACHE_MODEL(r4300, op); break;
+ 	case 48: /* Major opcode 48: LL */
+ 		LL(r4300, op);
+ 		break;
+diff --git a/mupen64plus-core/src/device/r4300/r4300_core.c b/mupen64plus-core/src/device/r4300/r4300_core.c
+index 1971c8b..9112ee1 100644
+--- a/mupen64plus-core/src/device/r4300/r4300_core.c
++++ b/mupen64plus-core/src/device/r4300/r4300_core.c
+@@ -362,17 +362,337 @@ uint32_t *fast_mem_access(struct r4300_core* r4300, uint32_t address)
+     return mem_base_u32(r4300->mem->base, address);
+ }
+ 
++
++/* ---- N64 cache model (test build only) ------------------------------------------------
++ * VR4300: 8 KB data cache, direct mapped, 16-byte lines, write-back;
++ *         16 KB instruction cache, direct mapped, 32-byte lines.
++ * Accesses through KSEG0 to RDRAM go through it; KSEG1, DMA and the RDP see RDRAM itself,
++ * so a missing flush gives the same stale data as the console. Starts when the program does. */
++#include <stdio.h>
++int cm_on;
++static struct { uint32_t tag; uint8_t valid, dirty; uint32_t w[4]; } cm_d[512];
++static struct { uint32_t tag; uint8_t valid; uint32_t w[8]; } cm_i[512];
++static unsigned long cm_stat[6];
++
++/* ---- rough VR4300 timing on top: one cycle per instruction, plus stalls. The memory figures are the
++ * usual ones for an NTSC N64 (code line 48, data line 44, half a line write overlaps the next fill). */
++static uint64_t cm_cyc, cm_ins;
++static uint32_t cm_prof[2 << 20];               /* cycles per instruction slot of the 8 MB */
++static uint32_t cm_count[2 << 20];
++static uint32_t cm_code[2 << 20], cm_data[2 << 20];              /* how much of it was waiting for code and for data */
++static uint32_t cm_pc;
++static int cm_prev_load, cm_prev_store, cm_profiling = 1;
++static int CM_IMISS = 48, CM_DMISS = 44, CM_WB = 20, CM_UNC = 32;
++static void cm_add(int n)
++{
++    cm_cyc += n;
++    if (cm_profiling && (cm_pc & UINT32_C(0x1fffffff)) < UINT32_C(0x800000)) cm_prof[(cm_pc & UINT32_C(0x7fffff)) >> 2] += n;
++}
++static void cm_wait(uint32_t* what, int n)
++{
++    cm_add(n);
++    if (cm_profiling && (cm_pc & UINT32_C(0x1fffffff)) < UINT32_C(0x800000)) what[(cm_pc & UINT32_C(0x7fffff)) >> 2] += n;
++}
++static void cm_save(void)
++{
++    FILE* f = fopen("prof.bin", "wb");
++    if (f) { fwrite(cm_prof, 1, sizeof cm_prof, f); fwrite(cm_count, 1, sizeof cm_count, f);
++             fwrite(cm_code, 1, sizeof cm_code, f); fwrite(cm_data, 1, sizeof cm_data, f); fclose(f); }
++}
++static FILE* cm_marks;
++/* CM_RUNS=file: every stretch of instructions that ran one after the other in the frames to be profiled, address and length;
++ * address 0 between two frames. For tests/order.py. */
++static FILE* cm_runs; static int cm_runs_on; static uint32_t cm_run[2];
++static void cm_run_end(void)
++{
++    if (cm_run[1]) fwrite(cm_run, 4, 2, cm_runs);
++    cm_run[1] = 0;
++}
++static void cm_run_mark(unsigned n)
++{
++    static int inside;
++    if (n == 1000 && getenv("CM_RUNS") && !cm_runs) cm_runs = fopen(getenv("CM_RUNS"), "wb");
++    if (!cm_runs) return;
++    if (n == 1000) inside = 1;
++    if (n == 1001) inside = 0;
++    if (n == 1 && inside) { cm_run[0] = 0; cm_run[1] = 1; cm_run_end(); cm_runs_on = 1; }
++    if (n == 3 && cm_runs_on) { cm_run_end(); cm_runs_on = 0; fflush(cm_runs); }
++}
++void cm_cost(uint32_t pc, uint32_t op)
++{
++    unsigned o = op >> 26, rs = op >> 21 & 31, rt = op >> 16 & 31, fn = op & 63;
++    int mem = o >= 32 && o != 47, load = (o >= 32 && o < 40) || o == 55 || o == 26 || o == 27, c = 1;
++    if (!cm_on) return;
++    cm_pc = pc; cm_ins++;
++    if (cm_runs_on) {
++        if (cm_run[1] && pc == cm_run[0] + cm_run[1] * 4) cm_run[1]++;
++        else { cm_run_end(); cm_run[0] = pc; cm_run[1] = 1; }
++    }
++    if (cm_profiling && (pc & UINT32_C(0x1fffffff)) < UINT32_C(0x800000)) cm_count[(pc & UINT32_C(0x7fffff)) >> 2]++;
++    if (cm_prev_load && (cm_prev_load == (int)rs || (cm_prev_load == (int)rt && (o == 0 || o == 4 || o == 5 || (o >= 40 && o < 47) || o == 63)))) c++;
++    if (cm_prev_store && mem) c++;
++    if (o == 0) switch (fn) {
++        case 24: case 25: c += 4; break;                /* mult */
++        case 26: case 27: c += 36; break;               /* div */
++        case 28: case 29: c += 7; break;
++        case 30: case 31: c += 68; break;
++    }
++    cm_prev_load = load ? (int)rt : 0;
++    cm_prev_store = mem && !load;
++    cm_add(c);
++    if (o == 11 && rt == 0 && rs == 0) {                /* sltiu $0,$0,n: a mark in the program under test */
++        unsigned n = op & 0xffff;
++        uint64_t r[6] = { n, cm_cyc, cm_ins, cm_stat[0], cm_stat[1], cm_stat[2] };
++        if (n == 1000) { memset(cm_prof, 0, sizeof cm_prof); memset(cm_count, 0, sizeof cm_count);
++                         memset(cm_code, 0, sizeof cm_code); memset(cm_data, 0, sizeof cm_data); cm_profiling = 1; }
++        if (n == 1001) cm_profiling = 0;
++        cm_run_mark(n);
++        if (!cm_marks) {
++            char* e = getenv("CM_COST");
++            if (e) sscanf(e, "%d,%d,%d,%d", &CM_IMISS, &CM_DMISS, &CM_WB, &CM_UNC);
++            cm_marks = fopen("marks.bin", "wb");
++            atexit(cm_save);
++        }
++        if (cm_marks) { fwrite(r, 1, sizeof r, cm_marks); if (n == 1) fflush(cm_marks); }
++    }
++}
++
++/* With CM_CLOCK=1 in the environment the CPU's counter, and with it the picture and the sound, follow the cost model instead
++ * of the number of instructions, and the cartridge takes the time that it really takes (pi_controller.c). */
++int cm_real_time(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("CM_CLOCK") != NULL;
++        if (on && getenv("CM_COST")) sscanf(getenv("CM_COST"), "%d,%d,%d,%d", &CM_IMISS, &CM_DMISS, &CM_WB, &CM_UNC);
++    }
++    return on && cm_on;
++}
++int cm_clock(uint32_t* count)
++{
++    static uint64_t last;
++    uint64_t now = cm_cyc / 2;
++    int on = cm_real_time();
++    if (on) *count = (uint32_t)(now - last);
++    last = now;
++    return on;
++}
++
++static void cm_wb(struct r4300_core* r4300, unsigned idx)
++{
++    uint32_t pa = cm_d[idx].tag << 12 | (idx & 0xff) << 4; int k;
++    for (k = 0; k < 4; k++) mem_write32(mem_get_handler(r4300->mem, pa + k*4), pa + k*4, cm_d[idx].w[k], ~UINT32_C(0));
++    cm_d[idx].dirty = 0; cm_stat[1]++; cm_wait(cm_data, CM_WB);
++}
++static uint32_t* cm_dline(struct r4300_core* r4300, uint32_t va, uint32_t pa)
++{
++    unsigned idx = va >> 4 & 511; int k;
++    if (!cm_d[idx].valid || cm_d[idx].tag != pa >> 12) {
++        if (cm_d[idx].valid && cm_d[idx].dirty) cm_wb(r4300, idx);
++        for (k = 0; k < 4; k++) mem_read32(mem_get_handler(r4300->mem, pa), (pa & ~UINT32_C(15)) + k*4, &cm_d[idx].w[k]);
++        cm_d[idx].valid = 1; cm_d[idx].dirty = 0; cm_d[idx].tag = pa >> 12; cm_stat[0]++; cm_wait(cm_data, CM_DMISS);
++    }
++    return cm_d[idx].w;
++}
++#define CM_MAPPED(pa) (cm_on && ((pa) & UINT32_C(0x1fffffff)) < UINT32_C(0x800000))
++#define CM_HIT(va) (cm_on && ((va) >> 29) == 4 && ((va) & UINT32_C(0x1fffffff)) < UINT32_C(0x800000))
++
++uint32_t* cm_fetch(struct r4300_core* r4300, uint32_t va)
++{
++    uint32_t pa = va & UINT32_C(0x1ffffffc); unsigned idx = va >> 5 & 511; int k;
++    if (!cm_on && va == UINT32_C(0x80000400)) { cm_on = 1; fprintf(stderr, "cache model: on\n"); if (getenv("CM_PROF")) atexit(cm_save); }
++    if (!CM_HIT(va)) return NULL;
++    if (!cm_i[idx].valid || cm_i[idx].tag != pa >> 12) {
++        for (k = 0; k < 8; k++) cm_i[idx].w[k] = *mem_base_u32(r4300->mem->base, (pa & ~UINT32_C(31)) + k*4);
++        cm_i[idx].valid = 1; cm_i[idx].tag = pa >> 12; cm_stat[2]++; cm_pc = va; cm_wait(cm_code, CM_IMISS);
++    }
++    return &cm_i[idx].w[pa >> 2 & 7];
++}
++void cm_op(struct r4300_core* r4300, uint32_t va, unsigned op)
++{
++    uint32_t tag = (va & UINT32_C(0x1fffffff)) >> 12; unsigned o = op >> 2, k;
++    if (!cm_on) return;
++    cm_stat[3]++;
++    if ((op & 3) == 1) {
++        unsigned idx = va >> 4 & 511; int hit = cm_d[idx].valid && cm_d[idx].tag == tag;
++        switch (o) {
++        case 0: if (cm_d[idx].valid && cm_d[idx].dirty) cm_wb(r4300, idx); cm_d[idx].valid = 0; break;
++        case 2: cm_d[idx].valid = 0; break;
++        case 3: if (cm_d[idx].valid && cm_d[idx].dirty && !hit) cm_wb(r4300, idx);
++                cm_d[idx].valid = cm_d[idx].dirty = 1; cm_d[idx].tag = tag;
++                if (!hit) for (k = 0; k < 4; k++) cm_d[idx].w[k] = UINT32_C(0xbadcac4e); break;
++        case 4: if (hit) cm_d[idx].valid = 0; break;
++        case 5: if (hit) { if (cm_d[idx].dirty) cm_wb(r4300, idx); cm_d[idx].valid = 0; } break;
++        case 6: if (hit && cm_d[idx].dirty) cm_wb(r4300, idx); break;
++        }
++    } else if ((op & 3) == 0) {
++        unsigned idx = va >> 5 & 511; int hit = cm_i[idx].valid && cm_i[idx].tag == tag;
++        if (o == 0 || o == 2 || (o == 4 && hit)) cm_i[idx].valid = 0;
++    }
++}
++/* sltiu $0,$4,2001: a mark with a number that is only known when it runs: 100000 + $4 in marks.bin */
++void cm_note(uint32_t v)
++{
++    uint64_t r[6] = { 100000 + (uint64_t)v, cm_cyc, cm_ins, cm_stat[0], cm_stat[1], cm_stat[2] };
++    if (cm_marks) fwrite(r, 1, sizeof r, cm_marks);
++}
++/* sltiu $0,$4,2000: the program under test has finished the 240x160 picture at $4, number $5.
++ * CM_SHOTS=FROM-TO/EVERY,... keeps some in shots.bin: the number, then the pixels as the program would read them.
++ * CM_STOP=N: that many are enough, a file "stop" tells lrhost. */
++void cm_picture(struct r4300_core* r4300)
++{
++    static FILE* f; static unsigned from[64], to[64], every[64]; static int n = -1;
++    uint32_t pa = (uint32_t)r4300_regs(r4300)[4] & UINT32_C(0x1fffffff), num = (uint32_t)r4300_regs(r4300)[5]; int i;
++    if (getenv("CM_STOP") && num == strtoul(getenv("CM_STOP"), NULL, 10)) { FILE* s = fopen("stop", "w"); if (s) fclose(s); }
++    if (n < 0) {
++        const char* e = getenv("CM_SHOTS");
++        for (n = 0; e && *e && n < 64; n++) {
++            char* q;
++            from[n] = to[n] = strtoul(e, &q, 10); every[n] = 1;
++            if (*q == '-') to[n] = strtoul(q + 1, &q, 10);
++            if (*q == '/') every[n] = strtoul(q + 1, &q, 10);
++            e = *q == ',' ? q + 1 : q;
++        }
++    }
++    for (i = 0; i < n; i++) if (num >= from[i] && num <= to[i] && (num - from[i]) % every[i] == 0) break;
++    if (i == n) return;
++    if (!f) f = fopen("shots.bin", "wb");
++    if (!f) return;
++    fwrite(&num, 4, 1, f);
++    for (i = 0; i < 240 * 160 * 2; i += 4, pa += 4) {
++        uint32_t w; unsigned idx = pa >> 4 & 511;
++        if (cm_d[idx].valid && cm_d[idx].tag == pa >> 12) w = cm_d[idx].w[pa >> 2 & 3];
++        else mem_read32(mem_get_handler(r4300->mem, pa), pa, &w);
++        fwrite(&w, 4, 1, f);
++    }
++    fflush(f);
++}
++void cm_report(void)
++{
++    fprintf(stderr, "cache model: %lu data fills, %lu write-backs, %lu code fills, %lu cache ops\n", cm_stat[0], cm_stat[1], cm_stat[2], cm_stat[3]);
++}
++
++/* CM_RULES=1: what the VR4300's manual forbids and an emulator does not notice. Said once for every instruction and rule. */
++static void cm_broken(struct r4300_core* r4300, const char* what, uint32_t pc, uint32_t op, uint32_t v)
++{
++    static struct { uint32_t pc; const char* what; } seen[1024]; static int n; int i;
++    for (i = 0; i < n; i++) if (seen[i].pc == pc && seen[i].what == what) return;
++    if (n < 1024) { seen[n].pc = pc; seen[n++].what = what; }
++    fprintf(stderr, "RULE: %s: %08x at %08x (%08x), return address %08x\n", what, op, pc, v, (uint32_t)r4300_regs(r4300)[31]);
++}
++static int cm_is_branch(uint32_t op)
++{
++    unsigned o = op >> 26, fn = op & 63;
++    if (o == 1) { unsigned rt = op >> 16 & 31; return rt < 4 || (rt >= 16 && rt < 20); }
++    return (o >= 2 && o <= 7) || (o >= 20 && o <= 23) || (o == 0 && (fn == 8 || fn == 9)) || (o == 17 && (op >> 21 & 31) == 8);
++}
++void cm_rules(struct r4300_core* r4300, uint32_t pc, uint32_t op)
++{
++    static int on = -1;
++    static unsigned since_hilo = 9;                     /* instructions since the last mfhi or mflo */
++    static uint32_t last_pc, last_op;
++    static uint64_t count;
++    static uint64_t mtc0_at[32], tlbw_at, tlbp_at;      /* when these were last written */
++    static int mfc0_to;                                 /* register that the last instruction read from CP0 */
++    const int64_t* r = (const int64_t*)r4300_regs(r4300);
++    unsigned o = op >> 26, rs = op >> 21 & 31, rt = op >> 16 & 31, rd = op >> 11 & 31, fn = op & 63;
++    int ext_rs = 0, ext_rt = 0;
++    if (on < 0) on = getenv("CM_RULES") != NULL;
++    if (!on || !cm_on) return;
++    count++;
++    if (cm_is_branch(last_op) && pc == last_pc + 4 && cm_is_branch(op)) cm_broken(r4300, "branch in a delay slot", pc, op, last_op);
++    if (cm_is_branch(last_op) && pc == last_pc + 4 && op == UINT32_C(0x42000018)) cm_broken(r4300, "eret in a delay slot", pc, op, last_op);
++    if (o == 0) {
++        if ((fn >= 24 && fn <= 31) || fn == 17 || fn == 19) {       /* mult ... ddivu, mthi, mtlo */
++            if (since_hilo < 2) cm_broken(r4300, "mult or div too soon after mfhi or mflo", pc, op, since_hilo);
++        }
++        switch (fn) {
++        case 32: case 33: case 34: case 35: case 24: case 25: case 26: case 27: ext_rs = ext_rt = 1; break;
++        case 2: case 3: ext_rt = 1; break;                          /* srl, sra */
++        case 6: case 7: ext_rt = 1; break;                          /* srlv, srav */
++        }
++    }
++    if (o == 8 || o == 9) ext_rs = 1;
++    if (ext_rs && rs && r[rs] != (int64_t)(int32_t)r[rs]) cm_broken(r4300, "rs is not a 32-bit number", pc, op, (uint32_t)(r[rs] >> 32));
++    if (ext_rt && rt && r[rt] != (int64_t)(int32_t)r[rt]) cm_broken(r4300, "rt is not a 32-bit number", pc, op, (uint32_t)(r[rt] >> 32));
++    if ((o == 4 || o == 5 || o == 20 || o == 21) && ((rs && r[rs] != (int64_t)(int32_t)r[rs]) || (rt && r[rt] != (int64_t)(int32_t)r[rt])))
++        cm_broken(r4300, "a branch compares more than 32 bits", pc, op, 0);
++    if ((o >= 32 || o == 26 || o == 27) && r[rs] != (int64_t)(int32_t)r[rs]) cm_broken(r4300, "an address with more than 32 bits", pc, op, (uint32_t)(r[rs] >> 32));
++    if (mfc0_to && ((o != 2 && o != 3 && o != 15 && mfc0_to == (int)rs && !(o == 0 && (fn == 0 || fn == 2 || fn == 3)) && o != 16) ||
++                    (mfc0_to == (int)rt && (o == 0 || o == 4 || o == 5 || (o >= 40 && o < 47) || o == 63 || (o == 16 && rs == 4)))))
++        cm_broken(r4300, "result of mfc0 used at once", pc, op, last_op);
++    mfc0_to = 0;
++    if (o == 16) {
++#define AGO(x) (count - (x) - 1)                                    /* instructions in between */
++#define NEAR(x, n) ((x) && AGO(x) < (n))
++        if (rs == 0) {                                              /* mfc0 */
++            mfc0_to = rt;
++            if (NEAR(mtc0_at[rd], 2)) cm_broken(r4300, "mfc0 too soon after mtc0", pc, op, rd);
++            if (rd == 0 && NEAR(tlbp_at, 2)) cm_broken(r4300, "mfc0 Index too soon after tlbp", pc, op, 0);
++        }
++        if (rs == 4) mtc0_at[rd] = count;
++        if (rs == 16 && (fn == 2 || fn == 6)) {                     /* tlbwi, tlbwr */
++            const struct tlb* tlb = &r4300->cp0.tlb;
++            const uint32_t* c = r4300_cp0_regs(&r4300->cp0);
++            uint32_t mask = c[CP0_PAGEMASK_REG] >> 13 & 0xfff, vpn2 = c[CP0_ENTRYHI_REG] >> 13;
++            int i, self = fn == 2 ? (int)(c[CP0_INDEX_REG] & 31) : -1;
++            if (NEAR(mtc0_at[2], 1) || NEAR(mtc0_at[3], 1) || NEAR(mtc0_at[5], 1) || NEAR(mtc0_at[10], 1) || (fn == 2 && NEAR(mtc0_at[0], 1)))
++                cm_broken(r4300, "tlbw too soon after mtc0", pc, op, 0);
++            for (i = 0; i < 32; i++) {
++                const struct tlb_entry* e = &tlb->entries[i];
++                uint32_t m = (uint32_t)(uint16_t)e->mask | mask;
++                if (i == self) continue;
++                if ((e->vpn2 & ~m) == (vpn2 & ~m) && (e->vpn2 || e->pfn_even || e->pfn_odd || e->v_even || e->v_odd))
++                    cm_broken(r4300, "two TLB entries for one address", pc, c[CP0_ENTRYHI_REG], (uint32_t)i << 24 | e->vpn2);
++            }
++            tlbw_at = count;
++        }
++        if (rs == 16 && fn == 8) {                                  /* tlbp */
++            if (NEAR(mtc0_at[10], 3) || NEAR(mtc0_at[5], 3)) cm_broken(r4300, "tlbp too soon after mtc0", pc, op, 0);
++            tlbp_at = count;
++        }
++        if (rs == 16 && fn == 24) {                                 /* eret */
++            if (NEAR(mtc0_at[14], 2) || NEAR(mtc0_at[12], 2)) cm_broken(r4300, "eret too soon after mtc0", pc, op, 0);
++            if (NEAR(tlbw_at, 3)) cm_broken(r4300, "eret too soon after tlbw", pc, op, 0);
++        }
++    }
++    if (tlbw_at && AGO(tlbw_at) < 3 && (o >= 32 && o != 47) && ((uint32_t)(r[rs] + (int16_t)op) >> 30) != 2)
++        cm_broken(r4300, "mapped address too soon after tlbw", pc, op, 0);
++    if (o == 0 && (fn == 16 || fn == 18)) since_hilo = 0;
++    else if (since_hilo < 9) since_hilo++;
++    last_pc = pc; last_op = op;
++}
++
++/* Cached accesses to anything but the 8 MB of memory: a console's bus cannot answer with a whole cache line there, and the CPU
++ * waits for ever. And uncached ones to places where there is nothing. Said once for every instruction. */
++static void cm_bus(struct r4300_core* r4300, uint32_t va, const char* what)
++{
++    static uint32_t seen[256]; static int n; int i;
++    uint32_t pa = va & UINT32_C(0x1fffffff), pc;
++    if (!cm_on || va >> 30 != 2 || pa < UINT32_C(0x800000)) return;
++    pc = *r4300_pc(r4300);
++    if (va >> 29 == 5 && ((pa >= UINT32_C(0x04000000) && pa < UINT32_C(0x04900000)) || pa >= UINT32_C(0x08000000) || (pa & UINT32_C(0x1ffc0000)) == UINT32_C(0x1fc00000))) return;
++    for (i = 0; i < n; i++) if (seen[i] == pc) return;
++    if (n < 256) seen[n++] = pc;
++    fprintf(stderr, "ODD: %s %s at %08x, by the instruction at %08x, return address %08x\n", va >> 29 == 4 ? "cached" : "uncached", what, va, pc, (uint32_t)r4300_regs(r4300)[31]);
++}
++
+ /* Read aligned word from memory.
+  * address may not be word-aligned for byte or hword accesses.
+  * Alignment is taken care of when calling mem handler.
+  */
+ int r4300_read_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t* value)
+ {
++    if (CM_HIT(address)) { *value = cm_dline(r4300, address, address & UINT32_C(0x1ffffffc))[address >> 2 & 3]; return 1; }
++    cm_bus(r4300, address, "read");
++    if (cm_on && (address >> 29) == 5) cm_add(CM_UNC);
+     if ((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000)) {
++        uint32_t va = address;
+         address = virtual_to_physical_address(r4300, address, 0);
+         if (address == 0) {
+             return 0;
+         }
++        if (CM_MAPPED(address)) { *value = cm_dline(r4300, va, address & UINT32_C(0x1ffffffc))[va >> 2 & 3]; return 1; }
+ 
+         /* Aleck64: the arcade bus answers physicals >= 0x80000000 unmasked */
+         if (g_aleck64_enabled && address >= UINT32_C(0x80000000)) {
+@@ -392,6 +712,8 @@ int r4300_read_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t
+ int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_t* value)
+ {
+     uint32_t w[2];
++    if (CM_HIT(address)) { uint32_t* l = cm_dline(r4300, address, address & UINT32_C(0x1ffffffc)) + (address >> 2 & 2); *value = (uint64_t)l[0] << 32 | l[1]; return 1; }
++    cm_bus(r4300, address, "read (8 bytes)");
+ 
+     /* XXX: unaligned dword accesses should trigger a address error,
+      * but inaccurate timing of the core can lead to unaligned address on reset
+@@ -401,10 +723,12 @@ int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_
+     }
+ 
+     if ((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000)) {
++        uint32_t va = address;
+         address = virtual_to_physical_address(r4300, address, 0);
+         if (address == 0) {
+             return 0;
+         }
++        if (CM_MAPPED(address)) { uint32_t* l = cm_dline(r4300, va, address & UINT32_C(0x1ffffffc)) + (va >> 2 & 2); *value = (uint64_t)l[0] << 32 | l[1]; return 1; }
+ 
+         /* Aleck64: the arcade bus answers physicals >= 0x80000000 unmasked */
+         if (g_aleck64_enabled && address >= UINT32_C(0x80000000)) {
+@@ -435,14 +759,18 @@ int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_
+  */
+ int r4300_write_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t value, uint32_t mask)
+ {
++    if (CM_HIT(address)) { uint32_t* l = cm_dline(r4300, address, address & UINT32_C(0x1ffffffc)) + (address >> 2 & 3); *l = (*l & ~mask) | (value & mask); cm_d[address >> 4 & 511].dirty = 1; return 1; }
++    cm_bus(r4300, address, "write");
+     if ((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000)) {
+ 
++        uint32_t va = address;
+         invalidate_r4300_cached_code(r4300, address, 4);
+ 
+         address = virtual_to_physical_address(r4300, address, 1);
+         if (address == 0) {
+             return 0;
+         }
++        if (CM_MAPPED(address)) { uint32_t* l = cm_dline(r4300, va, address & UINT32_C(0x1ffffffc)) + (va >> 2 & 3); *l = (*l & ~mask) | (value & mask); cm_d[va >> 4 & 511].dirty = 1; return 1; }
+ 
+         /* Aleck64: the arcade bus answers physicals >= 0x80000000 unmasked */
+         if (g_aleck64_enabled && address >= UINT32_C(0x80000000)) {
+@@ -465,6 +793,8 @@ int r4300_write_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_
+ /* Write aligned dword to memory */
+ int r4300_write_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_t value, uint64_t mask)
+ {
++    if (CM_HIT(address)) { uint32_t* l = cm_dline(r4300, address, address & UINT32_C(0x1ffffffc)) + (address >> 2 & 2); uint32_t mh = mask >> 32, ml = (uint32_t)mask; l[0] = (l[0] & ~mh) | ((uint32_t)(value >> 32) & mh); l[1] = (l[1] & ~ml) | ((uint32_t)value & ml); cm_d[address >> 4 & 511].dirty = 1; return 1; }
++    cm_bus(r4300, address, "write (8 bytes)");
+     /* XXX: unaligned dword accesses should trigger a address error,
+      * but inaccurate timing of the core can lead to unaligned address on reset
+      * so just emit a warning and keep going */
+@@ -474,12 +804,14 @@ int r4300_write_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64
+ 
+     if ((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000)) {
+ 
++        uint32_t va = address;
+         invalidate_r4300_cached_code(r4300, address, 8);
+ 
+         address = virtual_to_physical_address(r4300, address, 1);
+         if (address == 0) {
+             return 0;
+         }
++        if (CM_MAPPED(address)) { uint32_t* l = cm_dline(r4300, va, address & UINT32_C(0x1ffffffc)) + (va >> 2 & 2); uint32_t mh = mask >> 32, ml = (uint32_t)mask; l[0] = (l[0] & ~mh) | ((uint32_t)(value >> 32) & mh); l[1] = (l[1] & ~ml) | ((uint32_t)value & ml); cm_d[va >> 4 & 511].dirty = 1; return 1; }
+ 
+         /* Aleck64: the arcade bus answers physicals >= 0x80000000 unmasked */
+         if (g_aleck64_enabled && address >= UINT32_C(0x80000000)) {
+diff --git a/mupen64plus-core/src/device/rcp/ai/ai_controller.c b/mupen64plus-core/src/device/rcp/ai/ai_controller.c
+index 710b657..1c69bb8 100644
+--- a/mupen64plus-core/src/device/rcp/ai/ai_controller.c
++++ b/mupen64plus-core/src/device/rcp/ai/ai_controller.c
+@@ -126,8 +126,12 @@ static unsigned int get_dma_duration(struct ai_controller* ai)
+ }
+ 
+ 
++extern void cm_odd(const char*, unsigned int, unsigned int);
+ static void do_dma(struct ai_controller* ai, struct ai_dma* dma)
+ {
++    cm_odd("sound: address", dma->address, 7);
++    cm_odd("sound: length", dma->length, 7);
++    if (((dma->address + dma->length) & 0x1FFF) == 0) cm_odd("sound: ends on a multiple of 8 KB", dma->address, ~0u);
+     /* lazy initialization of sample format */
+     if (ai->samples_format_changed)
+     {
+diff --git a/mupen64plus-core/src/device/rcp/mi/mi_controller.c b/mupen64plus-core/src/device/rcp/mi/mi_controller.c
+index ea36b8f..d29e881 100644
+--- a/mupen64plus-core/src/device/rcp/mi/mi_controller.c
++++ b/mupen64plus-core/src/device/rcp/mi/mi_controller.c
+@@ -88,6 +88,10 @@ void read_mi_regs(void* opaque, uint32_t address, uint32_t* value)
+         return;
+     }
+ 
++    {
++        void late_poll(void);
++        late_poll();
++    }
+     *value = mi->regs[reg];
+ }
+ 
+diff --git a/mupen64plus-core/src/device/rcp/pi/pi_controller.c b/mupen64plus-core/src/device/rcp/pi/pi_controller.c
+index 80107c6..57a61f8 100644
+--- a/mupen64plus-core/src/device/rcp/pi/pi_controller.c
++++ b/mupen64plus-core/src/device/rcp/pi/pi_controller.c
+@@ -19,6 +19,8 @@
+  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++#include <stdio.h>
++#include <stdlib.h>
+ #include "pi_controller.h"
+ 
+ #include <stdint.h>
+@@ -64,6 +66,7 @@ static uint32_t pi_dram_span(const struct pi_controller* pi,
+ }
+ 
+ int g_dma_bus_timing = 0;
++extern int cm_real_time(void);
+ void (*pi_dma_rdram_write_hook)(uint32_t dram_addr, uint32_t length) = NULL;
+ 
+ unsigned int pi_dma_duration(const uint32_t* regs, uint32_t cart_addr, uint32_t length)
+@@ -107,6 +110,33 @@ unsigned int pi_dma_duration(const uint32_t* regs, uint32_t cart_addr, uint32_t
+     return (unsigned int)((clocks * 3 + 3) / 4);
+ }
+ 
++/* Things a console, or another N64, may not take: said once per kind and value */
++void cm_odd(const char* what, unsigned int value, unsigned int low_bits)
++{
++    static struct { const char* what; unsigned int odd; } seen[64];
++    static int n;
++    int i;
++    unsigned int odd = value & low_bits;
++    if (!odd) return;
++    for (i = 0; i < n; i++) if (seen[i].what == what && seen[i].odd == odd) return;
++    if (n < 64) { seen[n].what = what; seen[n++].odd = odd; }
++    fprintf(stderr, "ODD: %s %08x\n", what, value);
++}
++
++static struct { const struct pi_dma_handler* handler; void* opaque; uint8_t* dram; uint32_t dram_addr, cart_addr, span; } late_dma;
++static int pi_late(void)
++{
++    static int late = -1;
++    if (late < 0) late = getenv("PI_LATE") ? atoi(getenv("PI_LATE")) : 0;
++    return late;
++}
++void late_dma_finish(void)
++{
++    if (!late_dma.handler) return;
++    late_dma.handler->dma_write(late_dma.opaque, late_dma.dram, late_dma.dram_addr, late_dma.cart_addr, late_dma.span);
++    late_dma.handler = NULL;
++}
++
+ static void dma_pi_read(struct pi_controller* pi)
+ {
+     uint32_t cart_addr;
+@@ -124,6 +154,9 @@ static void dma_pi_read(struct pi_controller* pi)
+     cart_addr = pi->regs[PI_CART_ADDR_REG] & ~UINT32_C(1);
+     dram_addr = pi->regs[PI_DRAM_ADDR_REG] & 0xfffffe;
+     length    = (pi->regs[PI_RD_LEN_REG] & UINT32_C(0x00ffffff)) + 1;
++    cm_odd("to the cartridge: memory address", pi->regs[PI_DRAM_ADDR_REG], 7);
++    cm_odd("to the cartridge: cartridge address", pi->regs[PI_CART_ADDR_REG], 1);
++    cm_odd("to the cartridge: length", length, 1);
+     dram      = (const uint8_t*)pi->ri->rdram->dram;
+ 
+     pi->get_pi_dma_handler(pi->cart, pi->dd, cart_addr, &opaque, &handler);
+@@ -141,7 +174,7 @@ static void dma_pi_read(struct pi_controller* pi)
+ 
+     span   = pi_dram_span(pi, dram_addr, length);
+     cycles = handler->dma_read(opaque, dram, dram_addr, cart_addr, span);
+-    if (g_dma_bus_timing)
++    if (g_dma_bus_timing || cm_real_time())
+         cycles = pi_dma_duration(pi->regs, cart_addr, length);
+ 
+     /* Mark DMA as busy */
+@@ -172,6 +205,14 @@ static void dma_pi_write(struct pi_controller* pi)
+     cart_addr = pi->regs[PI_CART_ADDR_REG] & ~UINT32_C(1);
+     dram_addr = pi->regs[PI_DRAM_ADDR_REG] & 0xfffffe;
+     length    = (pi->regs[PI_WR_LEN_REG] & UINT32_C(0x00ffffff)) + 1;
++    cm_odd("from the cartridge: memory address", pi->regs[PI_DRAM_ADDR_REG], 7);
++    cm_odd("from the cartridge: cartridge address", pi->regs[PI_CART_ADDR_REG], 1);
++    cm_odd("from the cartridge: length", length, 7);
++    {
++        static int on = -1;                             /* CM_PILOG=1: every transfer from the cartridge */
++        if (on < 0) on = getenv("CM_PILOG") != NULL;
++        if (on) fprintf(stderr, "PI %08x %08x %x\n", pi->regs[PI_CART_ADDR_REG], pi->regs[PI_DRAM_ADDR_REG], length);
++    }
+     dram      = (uint8_t*)pi->ri->rdram->dram;
+ 
+     pi->get_pi_dma_handler(pi->cart, pi->dd, cart_addr, &opaque, &handler);
+@@ -194,8 +235,18 @@ static void dma_pi_write(struct pi_controller* pi)
+     span   = pi_dram_span(pi, dram_addr, length);
+     if (pi_dma_rdram_write_hook != NULL && span != 0)
+         pi_dma_rdram_write_hook(dram_addr, span);
++    if (pi_late())
++    {
++        /* PI_LATE=n: until the transfer is over there is garbage in memory; it takes n % of the time */
++        uint32_t i;
++        for (i = 0; i < span; i++) ((uint8_t*)dram)[(dram_addr + i) ^ 3] = 0xE7 ^ (uint8_t)(i * 5);
++        late_dma.handler = handler; late_dma.opaque = opaque; late_dma.dram = dram;
++        late_dma.dram_addr = dram_addr; late_dma.cart_addr = cart_addr; late_dma.span = span;
++        cycles = pi_dma_duration(pi->regs, cart_addr, length) * (uint64_t)pi_late() / 100;
++    }
++    else
+     cycles = handler->dma_write(opaque, dram, dram_addr, cart_addr, span);
+-    if (g_dma_bus_timing)
++    if (!pi_late() && (g_dma_bus_timing || cm_real_time()))
+         cycles = pi_dma_duration(pi->regs, cart_addr, length);
+ 
+     post_framebuffer_write(&pi->dp->fb, dram_addr, span);
+@@ -329,6 +380,7 @@ void pi_end_of_dma_event(void* opaque)
+ {
+     struct pi_controller* pi = (struct pi_controller*)opaque;
+ 
++    late_dma_finish();
+     /* Only a DMA interrupts on completion; a CPU write to the bus just
+      * stops being busy. */
+     if (!(pi->regs[PI_STATUS_REG] & PI_STATUS_DMA_BUSY))
+diff --git a/mupen64plus-core/src/device/rcp/rdp/rdp_core.c b/mupen64plus-core/src/device/rcp/rdp/rdp_core.c
+index 6815328..70ece3d 100644
+--- a/mupen64plus-core/src/device/rcp/rdp/rdp_core.c
++++ b/mupen64plus-core/src/device/rcp/rdp/rdp_core.c
+@@ -150,6 +150,10 @@ void read_dpc_regs(void* opaque, uint32_t address, uint32_t* value)
+ 
+     if (reg == DPC_CLOCK_REG)
+         dp->dpc_regs[DPC_CLOCK_REG] = dpc_clock_now(dp);
++    {
++        void late_poll(void);
++        late_poll();
++    }
+ 
+     *value = dp->dpc_regs[reg];
+ }
+@@ -182,6 +186,12 @@ void write_dpc_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
+         dp->dpc_regs[DPC_CURRENT_REG] = dp->dpc_regs[DPC_START_REG];
+         break;
+     case DPC_END_REG:
++        {
++            extern int late_rcp, rdp_late;
++            void late_read_env(void);
++            if (late_rcp < 0) late_read_env();
++            if (late_rcp > 0) { rdp_late = late_rcp; break; }
++        }
+         unprotect_framebuffers(&dp->fb);
+         angrylion_sync_full_seen = 0;
+         /* This path consumes the DP interrupt itself, below, from
+@@ -286,7 +296,9 @@ void write_dps_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
+ void rdp_interrupt_event(void* opaque)
+ {
+     struct rdp_core* dp = (struct rdp_core*)opaque;
++    int rcp_alarm_rings(void);
+ 
++    if (rcp_alarm_rings()) return;
+     raise_rcp_interrupt(dp->mi, MI_INTR_DP);
+ }
+ 
+diff --git a/mupen64plus-core/src/device/rcp/rsp/rsp_core.c b/mupen64plus-core/src/device/rcp/rsp/rsp_core.c
+index b4a1cc8..fff15a2 100644
+--- a/mupen64plus-core/src/device/rcp/rsp/rsp_core.c
++++ b/mupen64plus-core/src/device/rcp/rsp/rsp_core.c
+@@ -58,6 +58,7 @@ static void sp_dma_invalidate(struct rsp_core* sp, uint32_t start, uint32_t leng
+     }
+ }
+ 
++extern void cm_odd(const char*, unsigned int, unsigned int);
+ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
+ {
+     unsigned int i,j;
+@@ -77,6 +78,11 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma)
+     unsigned char *spmem = (unsigned char*)sp->mem + bank;
+     unsigned char *dram = (unsigned char*)sp->ri->rdram->dram;
+ 
++    cm_odd("RSP transfer: own address", dma->memaddr, 7);
++    cm_odd("RSP transfer: memory address", dma->dramaddr, 7);
++    cm_odd("RSP transfer: length", (l & 0xfff) + 1, 7);
++    if ((dma->memaddr & 0xfff) + length * count > 0x1000) cm_odd("RSP transfer: over the end of its memory", dma->memaddr, ~0u);
++
+     if (dma->dir == SP_DMA_READ)
+     {
+         for(j=0; j<count; j++) {
+@@ -238,7 +244,14 @@ static void update_sp_status(struct rsp_core* sp, uint32_t w)
+         return;
+ 
+     if (!(sp->regs[SP_STATUS_REG] & SP_STATUS_HALT))
+-        do_SP_Task(sp);
++    {
++        extern int late_rcp, rsp_late;
++        void late_read_env(void);
++        if (late_rcp < 0) late_read_env();
++        int rcp_start(void);
++        if (late_rcp > 0) rsp_late = late_rcp;
++        else if (!rcp_start()) do_SP_Task(sp);
++    }
+ }
+ 
+ void init_rsp(struct rsp_core* sp,
+@@ -272,6 +285,8 @@ void read_rsp_mem(void* opaque, uint32_t address, uint32_t* value)
+ {
+     struct rsp_core* sp = (struct rsp_core*)opaque;
+     uint32_t addr = rsp_mem_address(address);
++    extern int rsp_late;
++    if (rsp_late) fprintf(stderr, "LATE_RCP: the CPU reads %08x while the RSP is busy\n", address);
+ 
+     *value = sp->mem[addr];
+ }
+@@ -280,6 +295,8 @@ void write_rsp_mem(void* opaque, uint32_t address, uint32_t value, uint32_t mask
+ {
+     struct rsp_core* sp = (struct rsp_core*)opaque;
+     uint32_t addr = rsp_mem_address(address);
++    extern int rsp_late;
++    if (rsp_late) fprintf(stderr, "LATE_RCP: the CPU writes %08x while the RSP is busy\n", address);
+ 
+     masked_write(&sp->mem[addr], value, mask);
+ }
+@@ -295,6 +312,10 @@ void read_rsp_regs(void* opaque, uint32_t address, uint32_t* value)
+         return;
+     }
+ 
++    {
++        void late_poll(void);
++        late_poll();
++    }
+     *value = sp->regs[reg];
+ 
+     if (reg == SP_SEMAPHORE_REG)
+diff --git a/mupen64plus-core/src/device/rcp/si/si_controller.c b/mupen64plus-core/src/device/rcp/si/si_controller.c
+index aef9d0c..2d3ef31 100644
+--- a/mupen64plus-core/src/device/rcp/si/si_controller.c
++++ b/mupen64plus-core/src/device/rcp/si/si_controller.c
+@@ -77,8 +77,10 @@ static void copy_pif_rdram(struct si_controller* si)
+     }
+ }
+ 
++extern void cm_odd(const char*, unsigned int, unsigned int);
+ static void dma_si_write(struct si_controller* si)
+ {
++    cm_odd("controller port: memory address", si->regs[SI_DRAM_ADDR_REG], 7);
+     if (!validate_dma(si, SI_PIF_ADDR_WR64B_REG))
+         return;
+ 
+@@ -127,6 +129,7 @@ unsigned int si_dma_duration(const struct si_controller* si, int read)
+ 
+ static void dma_si_read(struct si_controller* si)
+ {
++    cm_odd("controller port: memory address", si->regs[SI_DRAM_ADDR_REG], 7);
+     if (!validate_dma(si, SI_PIF_ADDR_RD64B_REG))
+         return;
+ 
+diff --git a/mupen64plus-core/src/device/rcp/vi/vi_controller.c b/mupen64plus-core/src/device/rcp/vi/vi_controller.c
+index 72a48fa..d718ce2 100644
+--- a/mupen64plus-core/src/device/rcp/vi/vi_controller.c
++++ b/mupen64plus-core/src/device/rcp/vi/vi_controller.c
+@@ -136,6 +136,35 @@ int vi_set_pace(struct vi_controller* vi, unsigned int rate, unsigned int cpu_pe
+     return changed;
+ }
+ 
++/* VI_LOG=file: four numbers for every field: the picture that was shown, the half line of the last change to another one
++ * (-1: none), the samples that the sound chip still has, the counter */
++#include <stdio.h>
++#include <stdlib.h>
++#include "device/rcp/ai/ai_controller.h"
++#include "device/device.h"
++extern struct device g_dev;
++static void cm_field_log(struct vi_controller* vi, int origin, uint32_t value)
++{
++    static FILE *f; static int asked; static int32_t changed = -1;
++    if (!asked) { asked = 1; if (getenv("VI_LOG")) f = fopen(getenv("VI_LOG"), "wb"); }
++    if (!f) return;
++    cp0_update_count(vi->mi->r4300);
++    if (origin) {
++        uint32_t line = 0;
++        if (value == vi->regs[VI_ORIGIN_REG]) return;
++        read_vi_regs(vi, 0x04400010, &line);
++        changed = line;
++    } else {
++        struct ai_controller* ai = &g_dev.ai;
++        uint32_t left = 0, *n = get_event(&vi->mi->r4300->cp0.q, AI_INT), now = r4300_cp0_regs(&vi->mi->r4300->cp0)[CP0_COUNT_REG];
++        if ((ai->regs[AI_STATUS_REG] & 0x40000000) && n && ai->fifo[0].duration)
++            left = (uint64_t)(*n - now) * ai->fifo[0].length / ai->fifo[0].duration / 4 + (ai->regs[AI_STATUS_REG] & 0x80000000 ? ai->fifo[1].length / 4 : 0);
++        int32_t r[4] = { (int32_t)vi->regs[VI_ORIGIN_REG], changed, (int32_t)left, (int32_t)now };
++        fwrite(r, 4, 4, f); fflush(f);
++        changed = -1;
++    }
++}
++
+ void set_vi_vertical_interrupt(struct vi_controller* vi)
+ {
+     if (!get_event(&vi->mi->r4300->cp0.q, VI_INT) && (vi->regs[VI_V_INTR_REG] < vi->regs[VI_V_SYNC_REG]))
+@@ -249,6 +278,7 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
+         return;
+ 
+     case VI_ORIGIN_REG:
++        cm_field_log(vi, 1, value & 0xffffff);
+         /* ORIGIN is a 24-bit register: a game may write a KSEG0 or KSEG1
+          * address (0xa0100000) and reads back the RDRAM one. Keeping the
+          * upper bits left the renderers looking for a frame buffer at an
+@@ -264,6 +294,7 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
+ void vi_vertical_interrupt_event(void* opaque)
+ {
+     struct vi_controller* vi = (struct vi_controller*)opaque;
++    cm_field_log(vi, 0, 0);
+     if (vi->dp->do_on_unfreeze & DELAY_DP_INT)
+         vi->dp->do_on_unfreeze |= DELAY_UPDATESCREEN;
+     else
+diff --git a/mupen64plus-core/src/plugin/emulate_game_controller_via_libretro.c b/mupen64plus-core/src/plugin/emulate_game_controller_via_libretro.c
+index 8c5a3d4..04f8b70 100644
+--- a/mupen64plus-core/src/plugin/emulate_game_controller_via_libretro.c
++++ b/mupen64plus-core/src/plugin/emulate_game_controller_via_libretro.c
+@@ -1052,6 +1052,15 @@ static void inputGetKeys_default( int Control, BUTTONS *Keys )
+       }
+    }
+ 
++   /* test build: the C buttons on what is left: RetroPad 8 right, 9 up, 14 down, 2 left */
++   if (!alternate_mapping && !cbuttons_mode)
++   {
++      Keys->R_CBUTTON = ret >> 8 & 1;
++      Keys->U_CBUTTON = ret >> 9 & 1;
++      Keys->D_CBUTTON = ret >> 14 & 1;
++      Keys->L_CBUTTON = ret >> 2 & 1;
++   }
++
+    // C buttons
+    analogX = input_cb(Control, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X);
+    analogY = input_cb(Control, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y);
+diff --git a/mupen64plus-core/src/plugin/plugin.c b/mupen64plus-core/src/plugin/plugin.c
+index 7d1e1f9..0f6b823 100644
+--- a/mupen64plus-core/src/plugin/plugin.c
++++ b/mupen64plus-core/src/plugin/plugin.c
+@@ -148,10 +148,154 @@ static void rsp_plugin_process_dlist(void)
+     gfx.processDList();
+ }
+ 
++/* LATE_RCP=n (test build): the RSP and the RDP do their work as late as they can get away with: only when the CPU has
++ * asked n times whether they are done. Shows whether the program touches things that are still in use. */
++int late_rcp = -1, rsp_late, rdp_late;
++void late_read_env(void)
++{
++    const char* e = getenv("LATE_RCP");
++    late_rcp = e ? atoi(e) : 0;
++}
++extern int angrylion_sync_full_seen;
++extern int g_rsp_task_consumes_dp;
++void do_SP_Task(struct rsp_core* sp);
++
++/* RCP_US=a,b (test build): the RSP finishes a microseconds after it was started, the RDP b microseconds after that. When the CPU
++ * looks after that time, they do all of their work at that moment: so everything they read has to be there until then. Only
++ * what the RSP does before it sets signal 0 is done at once. */
++int rcp_timed = -1;
++static uint32_t rcp_rsp_ticks, rcp_rdp_ticks, rcp_rsp_due, rcp_rdp_due;
++static int rcp_rsp_on, rcp_rdp_on;
++extern int cm_rsp_pause;
++void cp0_update_count(struct r4300_core* r4300);
++static uint32_t rcp_now(void)
++{
++    cp0_update_count(&g_dev.r4300);
++    return r4300_cp0_regs(&g_dev.r4300.cp0)[CP0_COUNT_REG];
++}
++/* So that the RDP's interrupt comes when it is due, not only when the CPU looks */
++static void rcp_alarm(uint32_t due)
++{
++    struct cp0* cp0 = &g_dev.r4300.cp0;
++    int32_t left = (int32_t)(due - rcp_now());
++    if (get_event(&cp0->q, DP_INT)) remove_event(&cp0->q, DP_INT);
++    add_interrupt_event(cp0, DP_INT, left > 0 ? left + 1 : 1);
++}
++int rcp_alarm_rings(void)                               /* 0: not in this mode */
++{
++    void late_poll(void);
++    struct mi_controller* mi = &g_dev.mi;
++    if (rcp_timed <= 0) return 0;
++    late_poll();
++    if (mi->regs[MI_INTR_REG] & mi->regs[MI_INTR_MASK_REG] & MI_INTR_DP) raise_maskable_interrupt(mi->r4300, CP0_CAUSE_IP2);
++    return 1;
++}
++static void rcp_rsp_run(void)
++{
++    struct rsp_core* sp = &g_dev.sp;
++    uint32_t save_pc = sp->regs2[SP_PC_REG] & ~0xfff;
++    sp->regs2[SP_PC_REG] &= 0xfff;
++    rsp.doRspCycles(0xffffffff);
++    sp->regs2[SP_PC_REG] = save_pc | (sp->regs2[SP_PC_REG] & 0xfff);
++}
++int rcp_start(void)                                     /* the CPU has started the RSP. 0: not in this mode */
++{
++    static int jobs = -1;                               /* CM_JOBS=1: prints where every list of jobs begins and ends */
++    if (jobs < 0) jobs = getenv("CM_JOBS") != NULL;
++    if (jobs)
++    {
++        const uint32_t* ram = g_dev.rdram.dram;
++        uint32_t from = g_dev.sp.mem[0] & 0x7FFFFF, at = from;
++        while (at - from < 0x10000 && ram[at / 4] >> 24)
++            at += ram[at / 4] >> 24 == 3 ? 8 + 8 * (ram[at / 4] & 0xFFFF) : ram[at / 4] >> 24 == 4 ? 8 : 32;
++        fprintf(stderr, "JOBS %08x-%08x\n", from, at + 8);
++    }
++    if (rcp_timed < 0)
++    {
++        const char* e = getenv("RCP_US");
++        unsigned a = 0, b = 0;
++        rcp_timed = e && sscanf(e, "%u,%u", &a, &b) == 2;
++        rcp_rsp_ticks = a * 47 - a / 8;
++        rcp_rdp_ticks = b * 47 - b / 8;
++    }
++    if (!rcp_timed) return 0;
++    if (rcp_rsp_on) fprintf(stderr, "RCP_US: the RSP is started while it is running\n");
++    {
++        static int stop = -1, starts;                   /* RSP_STOP=n: from the start after that the RSP does nothing any more */
++        if (stop < 0) stop = getenv("RSP_STOP") ? atoi(getenv("RSP_STOP")) : 0;
++        if (stop && ++starts > stop) return 1;
++    }
++    cm_rsp_pause = 1;
++    rcp_rsp_run();
++    cm_rsp_pause = 0;
++    rcp_rsp_on = !(g_dev.sp.regs[SP_STATUS_REG] & SP_STATUS_HALT);
++    rcp_rsp_due = rcp_now() + rcp_rsp_ticks;
++    if (rcp_rsp_on) rcp_alarm(rcp_rsp_due);
++    return 1;
++}
++int rcp_rdp_dead;                                       /* RDP_STOP=n: after n lists the RDP stops for good */
++static int rdp_stops(void)
++{
++    static int stop = -1, lists;
++    if (stop < 0) stop = getenv("RDP_STOP") ? atoi(getenv("RDP_STOP")) : 0;
++    if (stop && ++lists > stop) rcp_rdp_dead = 1;
++    return rcp_rdp_dead;
++}
++void rcp_rdp_now(void)                                  /* the RSP waits for the RDP */
++{
++    struct mi_controller* mi = &g_dev.mi;
++    uint32_t dp = mi->regs[MI_INTR_REG] & MI_INTR_DP;
++    if (rdp_stops()) return;
++    rcp_rdp_on = 0;
++    rdp_late = 0;
++    angrylion_sync_full_seen = 0;
++    g_rsp_task_consumes_dp = 1;
++    gfx.processRDPList();
++    g_rsp_task_consumes_dp = 0;
++    mi->regs[MI_INTR_REG] = (mi->regs[MI_INTR_REG] & ~MI_INTR_DP) | (angrylion_sync_full_seen ? MI_INTR_DP : dp);
++}
++int rcp_rdp_pending(void) { return !rcp_rdp_dead && (rcp_timed > 0 ? rcp_rdp_on : late_rcp > 0 && rdp_late); }
++static void rcp_poll(void)
++{
++    struct mi_controller* mi = &g_dev.mi;
++    uint32_t now;
++    if (!rcp_rsp_on && !rcp_rdp_on) return;
++    now = rcp_now();
++    if (rcp_rsp_on && (int32_t)(now - rcp_rsp_due) >= 0) { rcp_rsp_on = 0; rcp_rsp_run(); }
++    if (rcp_rdp_on && !rcp_rsp_on && (int32_t)(now - rcp_rdp_due) >= 0)
++    {
++        uint32_t dp = mi->regs[MI_INTR_REG] & MI_INTR_DP;
++        rcp_rdp_on = 0;
++        if (rdp_stops()) return;
++        angrylion_sync_full_seen = 0;
++        g_rsp_task_consumes_dp = 1;
++        gfx.processRDPList();
++        g_rsp_task_consumes_dp = 0;
++        mi->regs[MI_INTR_REG] = (mi->regs[MI_INTR_REG] & ~MI_INTR_DP) | (angrylion_sync_full_seen ? MI_INTR_DP : dp);
++    }
++}
+ static void rsp_plugin_process_rdp(void)
+ {
++    if (late_rcp < 0) late_read_env();
++    if (late_rcp > 0) { rdp_late = late_rcp; return; }
++    if (rcp_timed > 0) { rcp_rdp_on = 1; rcp_rdp_due = rcp_now() + rcp_rdp_ticks; rcp_alarm(rcp_rdp_due); return; }
+     gfx.processRDPList();
+ }
++void late_poll(void)
++{
++    struct mi_controller* mi = &g_dev.mi;
++    if (rcp_timed > 0) { rcp_poll(); return; }
++    if (rsp_late) { if (--rsp_late == 0) do_SP_Task(&g_dev.sp); }
++    else if (rdp_late && --rdp_late == 0)
++    {
++        uint32_t dp = mi->regs[MI_INTR_REG] & MI_INTR_DP;
++        angrylion_sync_full_seen = 0;
++        g_rsp_task_consumes_dp = 1;
++        gfx.processRDPList();
++        g_rsp_task_consumes_dp = 0;
++        mi->regs[MI_INTR_REG] = (mi->regs[MI_INTR_REG] & ~MI_INTR_DP) | (angrylion_sync_full_seen ? MI_INTR_DP : dp);
++    }
++}
+ 
+ static void rsp_plugin_show_cfb(void)
+ {
+diff --git a/mupen64plus-rsp-cxd4/su.c b/mupen64plus-rsp-cxd4/su.c
+index 934d689..ed021a1 100644
+--- a/mupen64plus-rsp-cxd4/su.c
++++ b/mupen64plus-rsp-cxd4/su.c
+@@ -21,6 +21,101 @@
+  */
+ #include "module.h"
+ 
++/* CM_DPLOG=1 prints what the RSP writes to the RDP's start and end */
++extern char *getenv(const char *);
++extern int dprintf(int, const char *, ...);
++static void cm_dplog(const char *what, unsigned int v)
++{
++    static int on = -1;
++    if (on < 0) on = getenv("CM_DPLOG") != 0;
++    if (on) dprintf(2, "DP %s %08x\n", what, v);
++}
++
++/* CM_DPDUMP=file: every piece of the list as it is handed over: from, to, contents */
++extern int open(const char *, int, ...);
++extern long write(int, const void *, unsigned long);
++static void cm_dpdump(const unsigned char *dram, unsigned int from, unsigned int to)
++{
++    static int f = -2;
++    if (f == -2) { const char *n = getenv("CM_DPDUMP"); f = n ? open(n, 0x241, 0644) : -1; }   /* O_WRONLY | O_CREAT | O_TRUNC */
++    if (f < 0) return;
++    unsigned int h[2] = { from, to };
++    write(f, h, 8);
++    if (to > from) write(f, dram + (from & 0x7FFFFF), to - from);
++}
++
++/* RSP_LATE=n (test build): a transfer between the RSP's memory and RDRAM takes about as long as on the console, times n/100, and
++ * its data only move when the program looks at SP_DMA_BUSY or SP_DMA_FULL after that time. Pieces of the RDP's list are drawn
++ * when somebody waits for that, or at the end. So whoever does not wait gets old data, as on the console.
++ * RSP_STAT=1: a line for every run: estimated clocks, ordinary and vector instructions, transfers, bytes, clocks spent waiting. */
++extern int atoi(const char *);
++static int cm_late = -1, cm_stats;
++static unsigned long long cm_now, cm_run0, cm_su, cm_vu, cm_xfers, cm_bytes, cm_waits, cm_ready[32], cm_vready[32], cm_due[2];
++static struct { int write; unsigned int mem, dram, len; } cm_q[2];
++static int cm_qn, cm_last, cm_rdp, cm_rdp_polls;
++extern int rcp_timed, late_rcp, rcp_rdp_dead, cm_rsp_pause;
++void rcp_rdp_now(void);
++int rcp_rdp_pending(void);                               /* handed over before this run, and not drawn yet */
++static void cm_late_env(void)
++{
++    const char *e = getenv("RSP_LATE");
++    cm_late = e ? atoi(e) : 0;
++    cm_stats = getenv("RSP_STAT") != 0;
++}
++/* one instruction: when can it start? One ordinary and one vector instruction next to each other start together. */
++static void cm_clock(unsigned int w)
++{
++    unsigned int op = w >> 26, rs = w >> 21 & 31, rt = w >> 16 & 31, rd = w >> 11 & 31, vector = op == 18 && w >> 25 & 1;
++    unsigned long long t = cm_now + 1;
++    if (w && cm_last && cm_last != (int)vector + 1) { t = cm_now; cm_last = 0; } else cm_last = vector + 1;
++#define AFTER(x) do { if ((x) > t) { t = (x); cm_last = vector + 1; } } while (0)
++    if (vector) { AFTER(cm_vready[rd]); AFTER(cm_vready[rt]); cm_vready[w >> 6 & 31] = t + 4; cm_vu++; }
++    else {
++        cm_su++;
++        AFTER(cm_ready[rs]);
++        if (op == 0) { AFTER(cm_ready[rt]); cm_ready[rd] = t + 1; }
++        else if (op >= 40 && op < 48) AFTER(cm_ready[rt]);
++        else if (op == 4 || op == 5) AFTER(cm_ready[rt]);
++        else if (op >= 8 && op < 16) cm_ready[rt] = t + 1;
++        else if (op >= 32 && op < 40) cm_ready[rt] = t + 3;
++        else if (op == 16 || op == 18) { if (rs & 4) { AFTER(cm_ready[rt]); if (op == 18) cm_vready[rd] = t + 4; } else { if (op == 18) AFTER(cm_vready[rd]); cm_ready[rt] = t + 3; } }
++        else if (op == 50) cm_vready[rt] = t + 4;
++        else if (op == 58) AFTER(cm_vready[rt]);
++        cm_ready[0] = 0;
++    }
++    cm_now = t;
++}
++static void cm_front(void);
++static void cm_push(int write, unsigned int len)
++{
++    unsigned int rows = (len >> 12 & 255) + 1, bytes = (len & 0xFFF) + 1;
++    unsigned long long cost = 20 + rows * (4 + bytes / 8), from = cm_now;
++    if (cm_qn == 2) { dprintf(2, "RSP_LATE: a third transfer while two are waiting, pc %03x\n", *CR[0] & 0xFFF); cm_front(); }
++    if (cm_qn == 1 && cm_due[0] > from) from = cm_due[0];
++    cm_q[cm_qn].write = write; cm_q[cm_qn].mem = *CR[0]; cm_q[cm_qn].dram = *CR[1]; cm_q[cm_qn].len = len;
++    cm_due[cm_qn++] = from + cost * cm_late / 100;
++    cm_xfers++; cm_bytes += rows * bytes;
++}
++static void cm_poll(void)
++{
++    if (cm_qn && cm_now < cm_due[0]) cm_waits++;
++    while (cm_qn && cm_now >= cm_due[0]) cm_front();
++}
++static void cm_rdp_draw(void)
++{
++    cm_rdp = cm_rdp_polls = 0;
++    if (rcp_timed > 0 || late_rcp > 0) rcp_rdp_now(); else GET_RSP_INFO(ProcessRdpList)();
++}
++static void cm_end_of_run(void)
++{
++    if (cm_qn) { dprintf(2, "RSP_LATE: the program ends while transfers are waiting\n"); while (cm_qn) cm_front(); }
++    if (cm_rdp) { cm_rdp = cm_rdp_polls = 0; GET_RSP_INFO(ProcessRdpList)(); }
++    if (cm_stats) dprintf(2, "RSP %llu clocks, %llu + %llu instructions, %llu transfers, %llu bytes, %llu waits\n", cm_now - cm_run0, cm_su, cm_vu, cm_xfers, cm_bytes, cm_waits);
++    cm_run0 = cm_now; cm_su = cm_vu = cm_xfers = cm_bytes = cm_waits = 0;
++}
++
++int cm_rsp_pause;                                       /* 1: leave when signal 0 is set, to go on later (RCP_US) */
++
+ u32 inst_word;
+ 
+ u32 SR[32];
+@@ -70,6 +165,18 @@ int MF_SP_STATUS_TIMEOUT;
+ void SP_CP0_MF(unsigned int rt, unsigned int rd)
+ {
+     SR[rt] = *(CR[rd %= NUMBER_OF_CP0_REGISTERS]);
++    if (rcp_rdp_dead && (rd == 10 || rd == 11)) {       /* nobody will ever answer: the RSP is left as it is, running */
++        static int polls;
++        if (++polls > 100000) { polls = 0; cm_rsp_pause = 2; }
++    }
++    if (cm_late > 0) {
++        if (rd == 5 || rd == 6) { cm_poll(); SR[rt] = rd == 5 ? cm_qn == 2 : cm_qn != 0; }
++        else if ((rd == 10 || rd == 11) && (cm_rdp || rcp_rdp_pending())) {
++            if (++cm_rdp_polls >= 3) { cm_rdp_draw(); SR[rt] = *CR[rd]; }
++            else if (rd == 11) SR[rt] |= 0x160;
++        }
++        if (rd == 11) SR[rt] |= 0x20;                       /* "pipe busy" stays set until the full sync */
++    }
+     SR[zero] = 0x00000000;
+     if (rd == 0x7) {
+         if (CFG_MEND_SEMAPHORE_LOCK == 0)
+@@ -101,12 +208,14 @@ static void MT_DMA_DRAM(unsigned int rt)
+ }
+ static void MT_DMA_READ_LENGTH(unsigned int rt)
+ {
++    if (cm_late > 0) { cm_push(0, SR[rt] | 07); return; }
+     *CR[0x2] = SR[rt] | 07;
+     SP_DMA_READ();
+     return;
+ }
+ static void MT_DMA_WRITE_LENGTH(unsigned int rt)
+ {
++    if (cm_late > 0) { cm_push(1, SR[rt] | 07); return; }
+     *CR[0x3] = SR[rt] | 07;
+     SP_DMA_WRITE();
+     return;
+@@ -133,6 +242,7 @@ static void MT_SP_STATUS(unsigned int rt)
+     *SP_STATUS_REG |=  (!!(SR[rt] & 0x00000100) <<  6);
+     *SP_STATUS_REG &= ~(!!(SR[rt] & 0x00000200) <<  7);
+     *SP_STATUS_REG |=  (!!(SR[rt] & 0x00000400) <<  7); /* yield request? */
++    if (cm_rsp_pause && SR[rt] & 0x400) cm_rsp_pause = 2;
+     *SP_STATUS_REG &= ~(!!(SR[rt] & 0x00000800) <<  8);
+     *SP_STATUS_REG |=  (!!(SR[rt] & 0x00001000) <<  8); /* yielded? */
+     *SP_STATUS_REG &= ~(!!(SR[rt] & 0x00002000) <<  9);
+@@ -162,10 +272,12 @@ static void MT_CMD_START(unsigned int rt)
+ 
+     if (GET_RCP_REG(DPC_BUFBUSY_REG)) /* lock hazards not implemented */
+         message("MTC0\nCMD_START");
++    if (cm_rdp) cm_rdp_draw();
+     GET_RCP_REG(DPC_END_REG)
+   = GET_RCP_REG(DPC_CURRENT_REG)
+   = GET_RCP_REG(DPC_START_REG)
+   = source;
++    cm_dplog("START", source);
+     return;
+ }
+ static void MT_CMD_END(unsigned int rt)
+@@ -173,8 +285,11 @@ static void MT_CMD_END(unsigned int rt)
+     if (GET_RCP_REG(DPC_BUFBUSY_REG))
+         message("MTC0\nCMD_END"); /* This is just CA-related. */
+     GET_RCP_REG(DPC_END_REG) = SR[rt] & 0xFFFFFFF8ul;
++    cm_dplog("END", SR[rt]);
++    cm_dpdump((const unsigned char *)DRAM, GET_RCP_REG(DPC_CURRENT_REG), GET_RCP_REG(DPC_END_REG));
+     if (GET_RSP_INFO(ProcessRdpList) == NULL) /* zilmar GFX #1.2 */
+         return;
++    if (cm_late > 0) { cm_rdp = 1; cm_rdp_polls = 0; return; }
+     GET_RSP_INFO(ProcessRdpList)();
+     return;
+ }
+@@ -338,6 +453,15 @@ void SP_DMA_WRITE(void)
+     return;
+ }
+ 
++static void cm_front(void)
++{
++    unsigned int mem = *CR[0], dram = *CR[1];
++    *CR[0] = cm_q[0].mem; *CR[1] = cm_q[0].dram; *CR[2 + cm_q[0].write] = cm_q[0].len;
++    if (cm_q[0].write) SP_DMA_WRITE(); else SP_DMA_READ();
++    *CR[0] = mem; *CR[1] = dram;
++    cm_q[0] = cm_q[1]; cm_due[0] = cm_due[1]; cm_qn--;
++}
++
+ /*** scalar, R4000 control flow manipulation ***/
+ 
+ static INLINE void J(u32 inst)
+@@ -2034,6 +2158,7 @@ NOINLINE void run_task(void)
+ 
+     PC = FIT_IMEM(GET_RCP_REG(SP_PC_REG));
+     for (;;) {
++        if (cm_rsp_pause == 2) { cm_rsp_pause = 0; goto RSP_halted_CPU_exit_point; }
+         inst_word = *(pi32)(IMEM + FIT_IMEM(PC));
+ 
+         /* The interpreter runs a task to completion and leaves only on
+@@ -2075,10 +2200,13 @@ EX:
+             goto RSP_halted_CPU_exit_point; /* Only BREAK and COP0 set this. */
+         SR[zero] = 0x00000000; /* already handled on per-instruction basis */
+ #endif
++        if (cm_late < 0) cm_late_env();
++        if (cm_late > 0 || cm_stats) cm_clock(inst_word);
+         switch (inst_word >> 26) {
+         case 000: /* SPECIAL */
+             switch (SPECIAL(inst_word, PC)) {
+             case -1: /* BREAK */
++                if (cm_late > 0 || cm_stats) cm_end_of_run();
+                 goto RSP_halted_CPU_exit_point;
+             case +1: /* JR and JALR */
+                 JUMP;
+diff --git a/mupen64plus-video-angrylion/n64video/rdp/fbuffer.c b/mupen64plus-video-angrylion/n64video/rdp/fbuffer.c
+index 20b3532..49f3382 100644
+--- a/mupen64plus-video-angrylion/n64video/rdp/fbuffer.c
++++ b/mupen64plus-video-angrylion/n64video/rdp/fbuffer.c
+@@ -290,8 +290,10 @@ static INLINE void fbread2_32(uint32_t wid, uint32_t curpixel, uint32_t* curpixe
+     }
+ }
+ 
++extern void cm_odd(const char*, unsigned int, unsigned int);
+ void rdp_set_color_image(uint32_t wid, const uint32_t* args)
+ {
++    cm_odd("RDP: picture address", args[1] & 0xffffff, 63);
+     state[wid].fb_format   = (args[0] >> 21) & 0x7;
+     state[wid].fb_size     = (args[0] >> 19) & 0x3;
+     /* the pixel domain holds al_scale * al_scale samples for every
+diff --git a/mupen64plus-video-angrylion/n64video/rdp/tex.c b/mupen64plus-video-angrylion/n64video/rdp/tex.c
+index 8583c2d..2712069 100644
+--- a/mupen64plus-video-angrylion/n64video/rdp/tex.c
++++ b/mupen64plus-video-angrylion/n64video/rdp/tex.c
+@@ -1059,13 +1059,17 @@ static void tile_tlut_common_cs_decoder(uint32_t wid, const uint32_t* args)
+     edgewalker_for_loads(wid, lewdata);
+ }
+ 
++extern void cm_odd(const char*, unsigned int, unsigned int);
+ void rdp_load_tlut(uint32_t wid, const uint32_t* args)
+ {
++    cm_odd("RDP: palette address", state[wid].ti_address, 7);
+     tile_tlut_common_cs_decoder(wid, args);
+ }
+ 
+ void rdp_load_tile(uint32_t wid, const uint32_t* args)
+ {
++    cm_odd("RDP: texture picture address", state[wid].ti_address, 7);
++    cm_odd("RDP: first dot of a texture", state[wid].ti_address + (((args[0] & 0xfff) >> 2) * state[wid].ti_width + (args[0] >> 14 & 0x3ff)) * (state[wid].ti_size == 2 ? 2 : state[wid].ti_size == 3 ? 4 : 1), 7);
+     tile_tlut_common_cs_decoder(wid, args);
+ }
+ 
+diff --git a/tools/lrhost.c b/tools/lrhost.c
+index 5c84c8e..d9a3da1 100644
+--- a/tools/lrhost.c
++++ b/tools/lrhost.c
+@@ -679,6 +679,7 @@ int main(int argc, char **argv)
+ #endif
+     /* what a frontend waits through before the first frame (the host's
+      * own GL or Vulkan set-up included) */
++    if (getenv("LRHOST_SRAM")) { FILE *q = fopen(getenv("LRHOST_SRAM"), "rb"); if (q) { size_t got = fread(r_get_memory_data(0), 1, r_get_memory_size(0), q); fclose(q); printf("save file: %zu bytes loaded\n", got); } }
+     load_ms = now_ms() - load_ms;
+     printf("retro_load_game and context_reset: %.3f ms\n", load_ms);
+     r_get_av(&av);
+@@ -766,6 +767,7 @@ int main(int argc, char **argv)
+             if (!r_unserialize(ra_buf, ra_size)) { fprintf(stderr, "run-ahead load failed at %d\n", i); return 1; }
+         }
+         r_run(); t1 = now_ms();
++        if (access("stop", F_OK) == 0) nframes = i + 1;             /* the program under test has done enough (CM_STOP) */
+         /* LRHOST_SAVE=file with LRHOST_SAVE_AT=n saves a state after run n */
+         if (getenv("LRHOST_SAVE") && getenv("LRHOST_SAVE_AT") && i == atol(getenv("LRHOST_SAVE_AT")))
+         {
+@@ -822,6 +824,7 @@ int main(int argc, char **argv)
+ #endif
+     /* as RetroArch closes content: the context goes first, then the game
+      * is unloaded (the core runs on to a stop: past its context) */
++    if (getenv("LRHOST_SRAM")) { FILE *q = fopen(getenv("LRHOST_SRAM"), "wb"); if (q) { fwrite(r_get_memory_data(0), 1, r_get_memory_size(0), q); fclose(q); } }
+     r_unload();
+     r_deinit();
+     /* what a frontend waits through at content close */

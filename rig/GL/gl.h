@@ -1,0 +1,11 @@
+/* type names only: lets a renderer-less build of the test emulator compile.
+   The repo ships its own GL/glext.h, which supplies the rest. */
+#ifndef STUB_GL_H
+#define STUB_GL_H
+#include <stddef.h>
+#include <stdint.h>
+typedef unsigned int GLenum; typedef unsigned char GLboolean; typedef unsigned int GLbitfield;
+typedef void GLvoid; typedef signed char GLbyte; typedef short GLshort; typedef int GLint;
+typedef unsigned char GLubyte; typedef unsigned short GLushort; typedef unsigned int GLuint;
+typedef int GLsizei; typedef float GLfloat; typedef float GLclampf; typedef double GLdouble; typedef double GLclampd;
+#endif

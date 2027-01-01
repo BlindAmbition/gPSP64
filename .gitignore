@@ -1,0 +1,8 @@
+build/
+rig/parallel-n64
+rig/mgba*
+!rig/mgba-shots.c
+!rig/mgba-rec.c
+__pycache__/
+*.gba
+*.sav
