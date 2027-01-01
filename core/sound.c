@@ -20,6 +20,7 @@
 
 
 #include "common.h"
+#include "state.h"
 
 #define NOINLINE      __attribute__((noinline))
 #define ALWAYS_INLINE inline __attribute__((always_inline))
@@ -37,7 +38,7 @@ u32 sound_on;
  * Historically this was an s16 buffer at 12-bit scale with a x16 shift at
  * readout, which quantized every channel to a 12-bit grid before mixing and
  * left the bottom 4 bits of the libretro output permanently zero. */
-static s32 sound_buffer[BUFFER_SIZE];
+static s32 sound_buffer[BUFFER_SIZE] __attribute__((aligned(16)));
 static u32 sound_buffer_base;
 
 /* The PSG frame sequencer (length, envelope, sweep) runs at 256 Hz: each
@@ -53,7 +54,7 @@ static u32 sound_buffer_base;
  * sound_buffer first. So is everything unusual. */
 static u32 read_at;                     /* the next frame to go out */
 static u32 loose_end;                   /* sound_buffer is empty from this frame on */
-static s32 pairs[2048];                 /* the GBC channels: left * 65536 + right, which can be added up like that */
+static s32 pairs[2048] __attribute__((aligned(16)));                 /* the GBC channels: left * 65536 + right, which can be added up like that */
 static u32 pairs_end;                   /* empty from this frame on */
 #define PAIRS_MASK 2047
 #define FIFO_MASK  (FIFO_BYTES - 1)
@@ -1055,4 +1056,20 @@ void sound_flush_ring(void)
    direct_sound_channel[0].buffer_index = gbc_sound_buffer_index;
    direct_sound_channel[1].buffer_index = gbc_sound_buffer_index;
 }
+#endif
+
+#ifdef FAST_SOUND
+/* For save states */
+const state_part state_sound[] =
+{
+  STATE("sndon", sound_on), STATE("direct", direct_sound_channel), STATE("psg", gbc_sound_channel), STATE("wave", wave_samples),
+  STATE("sndread", read_at), STATE("sndend", loose_end), STATE("pairend", pairs_end), STATE("volumes", psg_pair),
+  STATE("psgat", gbc_sound_buffer_index), STATE("psglast", gbc_sound_last_cpu_ticks), STATE("psgpart", gbc_sound_partial_ticks),
+  STATE("left", gbc_sound_master_volume_left), STATE("right", gbc_sound_master_volume_right), STATE("master", gbc_sound_master_volume), STATE_END
+};
+const state_part state_big[] =
+{
+  { "iwram", iwram + 0x8000, 0x8000 }, { "ewram", ewram, 0x40000 }, { "vram", vram, 0x18000 },
+  STATE("sound", sound_buffer), STATE("pairs", pairs), STATE_END
+};
 #endif

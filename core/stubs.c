@@ -1,6 +1,7 @@
 /* Parts of gpSP the N64 port leaves out: cheats, and everything that plugs into the link port.
  * An empty link port still has to answer in time, or games that look for a cable would wait forever. */
 #include "common.h"
+#include "state.h"
 
 int serial_mode = SERIAL_MODE_DISABLED;
 u32 cheat_master_hook = 0xffffffff;
@@ -88,3 +89,5 @@ void update_input(u32 buttons)
   old_key = buttons;
   write_ioreg(REG_P1, (~buttons) & 0x3FF);
 }
+
+const state_part state_serial[] = { STATE("serial", serial_irq_cycles), STATE_END };

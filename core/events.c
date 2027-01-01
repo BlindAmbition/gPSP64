@@ -11,6 +11,7 @@
  * execute_cycles is the distance from the last bookkeeping to the next stop, reg[CYCLES_LEFT] how much of
  * that is left. */
 #include "common.h"
+#include "state.h"
 
 #ifdef LAZY_EVENTS
 #ifdef N64
@@ -811,6 +812,17 @@ void init_events(void)
   execute_cycles = next_event();
   reg[CYCLES_LEFT] = execute_cycles;
 }
+
+/* For save states */
+const state_part state_events[] =
+{
+  STATE("line", line), STATE("linepos", line_pos), STATE("linelag", line_lag), STATE("hblank", hblank_seen), STATE("drawn", lines_done),
+  STATE("irqs", irq_waiting), STATE("hdma", hdma_mode), STATE("hdmaln", hdma_from),
+  STATE("callson", calls_on), STATE("callsln", calls_from), STATE("callrun", call_running), STATE("callpc", call_pc), STATE("calltim", calls_time),
+  STATE("callat", calls_line), STATE("callpos", calls_pos), STATE("calldbt", calls_debt), STATE("calldma", calls_dma),
+  STATE("vidat", video_at), STATE("timat", timer_at), STATE("sndat", sound_at), STATE("stale", stale),
+  STATE("timers", timer), STATE_END
+};
 
 #ifdef TRACE_EVENTS
 u32 trace_log[8192], trace_count;

@@ -51,6 +51,7 @@ real console would not accept. It takes some minutes, once. Then for example
     python3 tests/compare.py build/selftest.gba 420 --script tests/scene-battle.txt             interpreter against the PC, frame by frame
     python3 tests/compare.py GAME.gba 300 --dynarec --script tests/keys.txt --check             both renderers on every frame
     python3 tests/compare.py GAME.gba 300 --dynarec --memory --build DIR --name x               picture, sound and memory of two builds, frame by frame (.got)
+    python3 tests/compare.py GAME.gba 620 --dynarec --memory --state --profile 500-560          a save state at frame 500, back to it at 560
     python3 tests/samerun.py GAME.gba 200 tests/keys.txt "" "--late"                            RSP and RDP as late as possible
     python3 tests/samerun.py GAME.gba 200 tests/keys.txt "" "--empty"                           code cache thrown away all the time
     python3 tests/compare.py ... --profile 360-420 --name x; python3 tests/profile.py x         estimated cycles by function

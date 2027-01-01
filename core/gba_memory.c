@@ -19,6 +19,7 @@
  */
 
 #include "common.h"
+#include "state.h"
 #include "platform.h"
 
 /* Sound */
@@ -1463,7 +1464,7 @@ void colours_again(void)
 {
   u32 i;
   for (i = 0; i < 512; i++)
-    palette_ram_converted[i] = convert_palette(eswap16(palette_ram[i]));
+    palette_ram_converted[i] = convert_palette(readaddress16(palette_ram, i * 2));
   reg[PAL_UPDATED] = 1;
 }
 #endif
@@ -3075,3 +3076,25 @@ void load_gamepak(const gba_rom_info *info)
    flash_bank_num = 0;
 }
 
+#ifdef N64
+/* For save states. What kind of save chip there is stays what it is, and so does the time of the clock: that goes on. */
+const state_part state_memory[] =
+{
+  STATE("io", io_registers), STATE("palette", palette_ram), STATE("oam", oam_ram), STATE("dma", dma), STATE("bus", dma_bus_val),
+  STATE("flash", flash_mode), STATE("flashat", flash_command_position), STATE("bank", flash_bank_num),
+  STATE("eeprom", eeprom_mode), STATE("eeadr", eeprom_address), STATE("eecount", eeprom_counter),
+  STATE("gpio", gpio), STATE("rtcmode", rtc_write_mode), STATE("rtccmd", rtc_command), STATE("rtcstat", rtc_status), STATE("rtcbits", rtc_bit_count),
+  STATE_END
+};
+void memory_state_loaded(void)
+{
+  update_gpio_romregs();                /* gpio.seen is the one thing in there that is an address of ours */
+  reload_timing_info();
+#ifdef HAVE_DYNAREC
+  if (code_timing() && dynarec_enable)
+    rom_flush_wanted = true;
+#endif
+  colours_again();
+  video_dirty = ~0;
+}
+#endif

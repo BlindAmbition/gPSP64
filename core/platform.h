@@ -28,6 +28,7 @@
 #define GBA_FLAG_DETAIL 2048    /* and where the time goes */
 #define GBA_FLAG_VERIFY 4096                /* read the whole game once and compare the sums before it starts */
 #define GBA_FLAG_RAW 8192                   /* the game is in the cartridge as it is, a plain .gba file: no words turned round, no sums */
+#define GBA_FLAG_STATE    16384             /* test builds: a save state at frame profile_from, back to it at profile_to */
 #define GBA_FLAG_QUICK    8                 /* test builds: leave memory out of the log */
 
 typedef struct
@@ -48,6 +49,8 @@ typedef struct
   uint32_t panel_at, panel_bytes;           /* the settings (menu/panel.c), a piece of program for the place of the drawing lists */
   uint32_t settings;                        /* SET_... */
   uint32_t settings_at;                     /* the sector of the SD card that keeps them. 0: none */
+  uint32_t game_stamp;                      /* date and time of the game's file, as FAT has them */
+  uint32_t last_sum;                        /* CRC-32 of last.txt, which says which file it is. 0: it could not be written */
 } gba_rom_info;
 
 #define SET_SPEED(s)   ((s) & 3)            /* turbo: 0 as fast as it goes, 1 150 %, 2 200 %, 3 300 % */

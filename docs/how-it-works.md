@@ -15,7 +15,7 @@ the address work, the picture is drawn by the console's two graphics processors,
 | `core/mips/mips_stub.S`, `n64/fastmem.S` | the assembly side: jumps between blocks, exceptions, TLB |
 | `n64/gfx.c`, `n64/rsp.S` | the picture: jobs from the CPU, RDP commands made by the RSP |
 | `n64/` rest | start-up, video, sound, saves, clock, controller, main loop |
-| `menu/` | the list of games, a program of its own: SD card, saves, starting the player. `menu/libcart` (devwizard64, from libdragon, public domain there) talks to the flashcarts, `menu/fatfs` (ChaN) knows the file system, `menu/font.c` is made from Inter (SIL Open Font License) by `tools/font.py` |
+| `menu/` | the list of games, a program of its own: SD card, saves, starting the player; and the settings and save states over a game. `menu/libcart` (devwizard64, from libdragon, public domain there) talks to the flashcarts, `menu/fatfs` (ChaN) knows the file system, `menu/font.c` is made from Inter (SIL Open Font License) by `tools/font.py` |
 | `tools/` | `build.py` puts the files together (`game`: the player and one game in one .z64, which the tests use), and `hilo.py` + `slots.py`, which every C file passes through |
 | `testrom/` | the GBA test program: checks, two scenes with about the load of a Pokemon game, walking and in battle, and one that goes through all effects of the GBA's picture chip |
 | `tests/`, `rig/` | test tools, and `rig/setup.sh` for what they need |
@@ -89,7 +89,12 @@ the address work, the picture is drawn by the console's two graphics processors,
   bright dots nearly alone and makes dark ones much darker. One texture rectangle for each line, no blending. By the figures in `tests/rdptime.py` that takes a Nintendo 64's
   RDP 1.8 ms and an overclocked Analogue 3D's 1.6. Clean takes nothing: the video chip shows the 160 lines itself.
 - **The settings over a game** are a program of their own (`menu/panel.c`, linked against the player). The player loads it from the cartridge to where its lists
-  for the RDP are, so it takes no memory from the game.
+  for the RDP are, so it takes no memory from the game. It brings its own file system, for the save states.
+- **Save states** (`core/state.h`, `menu/states.c`) are only made between two frames, where nothing of the game is in the processor's registers. Each file in `core/` has a list of what belongs to the
+  game in it: some 60 small pieces, each with a name and its size, and five big ones (the GBA's memory, and sound that is on its way). A later version can tell from the names whether it still understands a state.
+  The file, 432 KB, is written under another name first, and read and checked completely before anything of the running game is overwritten. Translated code, the clock's time and the game's own save are not in it.
+  `tests/compare.py --state --profile A-B` goes back to frame A at frame B: from then on every picture, every sample and all of memory have to be as they were the first time.
+  (Where a game asks for an interrupt after every line, as in FireRed's battle transitions, sound and memory can drift by a few cycles, because `core/dry_run.c` starts to watch anew. The pictures are the same.)
 
 Known differences from a GBA: see-through colours can be one step (of 32) off, the outermost dots of turned sprites can differ, and timing is
 gpSP's, not exact.

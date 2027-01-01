@@ -8,6 +8,7 @@ The first version on GitHub. Before it there were only test versions, under the 
 
 * List of the games on the SD card, with long file names and `.sav` files next to the games; the last game is remembered
 * Full speed first: when a scene is too much for the console, pictures are left out in time and the game keeps its pace
+* Save states: three slots for each game, on the SD card
 * Turbo, a pause menu with settings, and a way back to the list from a game
 * Colours for a modern screen (Natural, GBA screen, Bright), a sharp picture, Scanlines and CRT
 * Real-time clock, and EEPROM, SRAM and Flash saves

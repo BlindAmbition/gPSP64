@@ -1045,3 +1045,12 @@ static u32 calls_do(u32 end)
   }
   return time;
 }
+
+/* A save state has been loaded: nothing that was found out before is true any more. */
+void dry_forget(void)
+{
+  memset(ways, 0, sizeof(ways));
+  ways_next = ways_vain = ways_pause = 0;
+  dry_tries = dry_pause = dry_busy = dry_seens = dry_kepts = 0;
+  call_idle = false;
+}

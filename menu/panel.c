@@ -3,6 +3,7 @@
  * functions, but not the other way round. panel_start() is where that one begins. */
 #include "menu.h"
 #include "panel.h"
+#include "states.h"
 #include "../core/platform.h"
 #include "libcart/cart.h"
 #include <string.h>
@@ -34,14 +35,20 @@ u32 settings_read(const u8 *t, u32 bytes)
 }
 
 /* ------------------------------------------------------------------ the menu */
-enum { GO_ON, TURBO, SPEED, SOUND, FILTER, PICTURE, COLOURS, SCREEN, FIGURES, RESTART, LIST, ROWS };
-static const char *const labels[ROWS] = { "Continue", "Turbo  (C-up)", "Turbo speed", "Turbo sound", "Sound", "Picture", "Colours", "Screen", "Debug row", "Restart game", "Back to the game list" };
+enum { GO_ON, SAVE, LOAD, TURBO, SPEED, SOUND, FILTER, PICTURE, COLOURS, SCREEN, FIGURES, RESTART, LIST, ROWS };
+static const char *const labels[ROWS] = { "Continue", "Save state", "Load state", "Turbo  (C-up)", "Turbo speed", "Turbo sound", "Sound", "Picture", "Colours", "Screen", "Debug row", "Restart game", "Back to the game list" };
 static const char *const speeds[4] = { "Unlimited", "150%", "200%", "300%" }, *const rows[3] = { "Off", "On", "Detailed" },
     *const colours[3] = { "Natural", "GBA screen", "Bright" }, *const screens[3] = { "Clean", "Scanlines", "CRT" };
 
+#ifdef PANEL
+static int slot;                                        /* the save state that is chosen, 0 to 2 */
+#endif
 static const char *value(const panel_call *c, int row)
 {
     switch (row) {
+#ifdef PANEL
+    case SAVE: case LOAD: return states_text(slot);
+#endif
     case TURBO:   return c->turbo ? "On" : "Off";
     case SPEED:   return speeds[SET_SPEED(c->settings)];
     case SOUND:   return c->settings & SET_QUIET ? "Off" : "On";
@@ -68,30 +75,44 @@ static void change(panel_call *c, int row, int by)
     }
     c->settings = s;
 }
+#ifdef PANEL
+/* A was pressed on one of these rows. 1: back to the game; -1: that has to start again */
+static int state_row(int row)
+{
+    static char text[120];
+    if (!states_look()) return 0;
+    if (states_there(slot)) {
+        snprintf(text, sizeof text, row == SAVE ? "%s\n\nIt is replaced by where you are now." : "%s\n\nYou go back to there. What you have done since then is lost.", states_text(slot));
+        if (!ui_ask(row == SAVE ? "Save over this one?" : "Load this state?", text, row == SAVE ? "save" : "load", "back")) return 0;
+    }
+    return row == SAVE ? states_save(slot) : states_load(slot);
+}
+#endif
 int settings_menu(panel_call *c, int in_game)
 {
     u8 row[ROWS];
     int n = 0, at = 0, draw = 1;
     for (int i = 0; i < ROWS; i++)
-        if (in_game ? i != LIST || c->list : i >= SPEED && i <= FIGURES) row[n++] = i;
-    int step = n > 9 ? 15 : n > 7 ? 17 : 18, height = n * step + 58, top = 120 - height / 2;
+        if (in_game ? (i != LIST && i != SAVE && i != LOAD) || c->list : i >= SPEED && i <= FIGURES) row[n++] = i;
+    int many = n > 11, step = many ? 14 : n > 9 ? 15 : n > 7 ? 17 : 18, head = many ? 24 : 34, height = n * step + head + (many ? 20 : 24), top = 120 - height / 2;
     ui_keys();
     for (;;) {
         if (draw) {
             ui_begin();
             ui_box(38, top, 244, height, RGB(24, 28, 58));
-            ui_text(TITLE, BRIGHT, 52, top + 8, in_game ? "Paused" : "Settings", -1, 0, W);
+            if (many) ui_text(SMALL, ACCENT, 54, top + 6, "Paused", -1, 0, W);
+            else ui_text(TITLE, BRIGHT, 52, top + 8, in_game ? "Paused" : "Settings", -1, 0, W);
             for (int k = 0; k < n; k++) {
-                int y = top + 34 + k * step, chosen = k == at;
+                int y = top + head + k * step, chosen = k == at;
                 const char *v = value(c, row[k]);
-                if (chosen) { ui_box(44, y - 1, 232, step, RGB(52, 62, 124)); ui_box(44, y + 2, 3, 12, RGB(143, 163, 255)); }
+                if (chosen) { ui_box(44, y - 1, 232, step + (many ? 2 : 0), RGB(52, 62, 124)); ui_box(44, y + 2, 3, step < 15 ? 11 : 12, RGB(143, 163, 255)); }
                 ui_text(TEXT, chosen ? BRIGHT : NORMAL, 54, y - 1, labels[row[k]], -1, 0, W);
                 if (!v) continue;
                 int w = ui_width(TEXT, v, -1);
                 if (chosen) { ui_text(TEXT, ACCENT, 262, y - 1, ">", -1, 0, W); ui_text(TEXT, ACCENT, 246 - w, y - 1, "<", -1, 0, W); }
                 ui_text(TEXT, chosen ? BRIGHT : DIM, 258 - w, y - 1, v, -1, 0, W);
             }
-            int y = top + height - 19, x = 54;
+            int y = top + height - (many ? 16 : 19), x = 54;
             x = ui_text(SMALL, ACCENT, x, y, "A", -1, 0, W) + 4; x = ui_text(SMALL, DIM, x, y, "choose", -1, 0, W) + 12;
             x = ui_text(SMALL, ACCENT, x, y, "B", -1, 0, W) + 4; ui_text(SMALL, DIM, x, y, in_game ? "continue" : "back", -1, 0, W);
             ui_end();
@@ -104,6 +125,19 @@ int settings_menu(panel_call *c, int in_game)
         if (k & KEY_DOWN) at = at + 1 < n ? at + 1 : 0;
         if (k & KEY_UP) at = at ? at - 1 : n - 1;
         if (k & KEY_CU && in_game) c->turbo = !c->turbo;
+#ifdef PANEL
+        if (row[at] == SAVE || row[at] == LOAD) {
+            static int looked;
+            if (!looked) { looked = 1; if (states_look()) slot = states_newest(); ui_keys(); }          /* only now: that takes the card a moment */
+            if (k & (KEY_LEFT | KEY_RIGHT)) slot = (slot + SLOTS + (k & KEY_LEFT ? -1 : 1)) % SLOTS;
+            if (k & (KEY_A | KEY_START)) {
+                int done = state_row(row[at]);
+                if (done) return done < 0 ? PANEL_RESTART : PANEL_GO_ON;
+                ui_keys();
+            }
+            continue;
+        }
+#endif
         if (k & (KEY_LEFT | KEY_RIGHT | KEY_A | KEY_START)) {
             if (value(c, row[at])) { change(c, row[at], k & KEY_LEFT ? -1 : 1); continue; }
             if (!(k & (KEY_A | KEY_START))) continue;
@@ -159,7 +193,9 @@ int panel_start(panel_call *c)
     ui_show(GROUND);
     ui_screen();
     ui_pictures(GROUND, (u16 *)video_frames, (u16 *)(video_frames + W * H * 2), NULL);
+    states_begin(c->game);
     what = settings_menu(c, 1);
+    states_end();
     /* The game's picture as it was */
     ui_show(GROUND);
     ui_field();

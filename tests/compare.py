@@ -45,6 +45,7 @@ p.add_argument('--scale', type=float, help='N64 frames per GBA frame')
 p.add_argument('--name')
 p.add_argument('--ref', default='host_lazy', help='PC program to compare with: host (gpSP\'s own timing) or host_lazy')
 p.add_argument('--build', default=f'{ROOT}/build', help='where player.z64 and player.elf are')
+p.add_argument('--state', action='store_true', help='with --profile A-B: a save state at frame A, back to it at B. From then on everything should be as from A on')
 p.add_argument('--profile', help='FROM-TO: frames to profile (tests/profile.py shows the result)')
 a = p.parse_args()
 a.scale = a.scale or (6.0 if a.dynarec else 14.0)
@@ -77,7 +78,7 @@ ref = np.fromfile(log, dtype='<u4').reshape(-1, 5)
 player = open(f'{a.build}/player.z64', 'rb').read()
 rom = f'{work}/{name}.z64'
 sys.stdout.flush()
-open(rom, 'wb').write(build.add_game(player, game, save, rtc, 4 | (0 if a.dynarec and a.memory else 8 if a.dynarec else 2) | 16 * a.soft | 32 * a.check | 64 * a.no_rsp | 128 * a.stop | 512 * a.skip | 1024 * a.empty | 8192 * a.raw, script,
+open(rom, 'wb').write(build.add_game(player, game, save, rtc, 4 | (0 if a.dynarec and a.memory else 8 if a.dynarec else 2) | 16 * a.soft | 32 * a.check | 64 * a.no_rsp | 128 * a.stop | 512 * a.skip | 1024 * a.empty | 8192 * a.raw | 16384 * a.state, script,
                                     tuple(map(int, a.profile.split('-'))) if a.profile else (0xFFFFFFFF, a.frames if a.stop else 0xFFFFFFFF), clock))
 total = int(a.frames * a.scale) + a.extra
 run_dir = f'{work}/{name}.run'

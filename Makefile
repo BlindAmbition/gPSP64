@@ -32,7 +32,7 @@ endif
 CFLAGS   := $(FLAGS) -std=gnu11
 CXXFLAGS := $(FLAGS) -std=gnu++17 -fno-exceptions -fno-rtti
 
-CORE   := main.o events.o cpu.o gba_memory.o video.o sound.o stubs.o
+CORE   := main.o events.o cpu.o gba_memory.o video.o sound.o stubs.o state.o
 SYS    := sys.o save.o clock.o audio.o gfx.o colour.o player.o
 OBJS   := $(OUT)/crt0.o $(OUT)/rsp.o $(OUT)/swap.o $(OUT)/turn.o $(OUT)/chain.o $(OUT)/bios.o $(addprefix $(OUT)/,$(CORE) $(SYS)) $(JIT)
 
@@ -67,7 +67,7 @@ $(OUT)/$(notdir $(basename $(1))).o: $(1) $(wildcard core/dry_run.c core/rom_uni
 	python3 tools/hilo.py fix $$(@:.o=.raw.s) $$(@:.o=.s)
 	clang $(TARGET) -c $$(@:.o=.s) -o $$@
 endef
-$(foreach s,core/main.c core/events.c core/gba_memory.c core/sound.c core/stubs.c core/cpu_threaded.c,$(eval $(call compile,$(s),clang,$(CFLAGS))))
+$(foreach s,core/main.c core/events.c core/gba_memory.c core/sound.c core/stubs.c core/state.c core/cpu_threaded.c,$(eval $(call compile,$(s),clang,$(CFLAGS))))
 $(foreach s,n64/sys.c n64/save.c n64/clock.c n64/audio.c n64/gfx.c n64/colour.c n64/player.c,$(eval $(call compile,$(s),clang,$(CFLAGS))))
 $(foreach s,core/cpu.cc core/video.cc,$(eval $(call compile,$(s),clang++,$(CXXFLAGS))))
 
@@ -87,8 +87,8 @@ $(OUT)/player.z64: $(OUT)/player.elf tools/build.py boot/ipl3_prod.z64
 
 # The game list, menu/: another program in the same file. gPSP64.z64 is the two of them.
 # Its settings are a program of their own as well (menu/panel.c), for the player: linked for the place where that one has its drawing lists.
-MENU   := menu.o ui.o panel.o chip.o cart.o ff.o ffunicode.o font.o
-PANEL  := panel.o ui.o cart.o
+MENU   := menu.o ui.o panel.o chip.o disk.o cart.o ff.o ffunicode.o font.o
+PANEL  := panel.o ui.o states.o disk.o cart.o ff.o ffunicode.o
 ROOM   := 108544
 MFLAGS := $(TARGET) -O2 -ffreestanding -fno-builtin -fomit-frame-pointer -fno-strict-aliasing -fno-delete-null-pointer-checks \
           -ffunction-sections -fdata-sections -mllvm -disable-mips-delay-filler -Iinclude -Imenu -Imenu/shim -DN64 -Wall -Wno-unused-function $(if $(DEBUG),-DDEBUG_LOG) -std=gnu11
@@ -100,19 +100,22 @@ $(OUT)/menu/$(notdir $(basename $(1))).o: $(1) $(wildcard menu/*.h menu/shim/*.h
 	clang $(TARGET) -c $$(@:.o=.s) -o $$@
 endef
 define compile_panel
-$(OUT)/panel/$(notdir $(basename $(1))).o: $(1) $(wildcard menu/*.h menu/shim/*.h menu/libcart/*.h n64/*.h include/*.h core/platform.h) tools/hilo.py | $(OUT)
+$(OUT)/panel/$(notdir $(basename $(1))).o: $(1) $(wildcard menu/*.h menu/shim/*.h menu/fatfs/*.h menu/libcart/*.h n64/*.h include/*.h core/platform.h core/state.h) tools/hilo.py | $(OUT)
 	mkdir -p $(OUT)/panel
 	clang $(MFLAGS) -Os -DPANEL -DPANEL_ROOM=$(ROOM) -S $$< -o $$(@:.o=.raw.s)
 	python3 tools/hilo.py fix $$(@:.o=.raw.s) $$(@:.o=.s)
 	clang $(TARGET) -c $$(@:.o=.s) -o $$@
 endef
-$(foreach s,menu/panel.c menu/ui.c menu/libcart/cart.c,$(eval $(call compile_panel,$(s))))
-$(OUT)/panel.elf: $(addprefix $(OUT)/panel/,$(PANEL)) $(OUT)/menu/font.o $(OUT)/player.elf menu/panel.ld
+$(foreach s,menu/panel.c menu/ui.c menu/states.c menu/disk.c menu/libcart/cart.c menu/fatfs/ff.c menu/fatfs/ffunicode.c,$(eval $(call compile_panel,$(s))))
+$(OUT)/panel.elf: $(addprefix $(OUT)/panel/,$(PANEL)) $(OUT)/menu/font_small.o $(OUT)/player.elf menu/panel.ld
 	ld.lld -m elf32btsmip -T menu/panel.ld --gc-sections --no-check-sections --defsym=PANEL_ROOM=$(ROOM) --defsym=PANEL_AT=0x$$(llvm-nm $(OUT)/player.elf | sed -n 's/ . gfx_list$$//p') \
-		--just-symbols=$(OUT)/player.elf -Map $(OUT)/panel.map -o $@ $(addprefix $(OUT)/panel/,$(PANEL)) $(OUT)/menu/font.o
+		--just-symbols=$(OUT)/player.elf -Map $(OUT)/panel.map -o $@ $(addprefix $(OUT)/panel/,$(PANEL)) $(OUT)/menu/font_small.o
 	python3 tools/hilo.py check $@
-$(foreach s,menu/menu.c menu/ui.c menu/panel.c menu/chip.c menu/libcart/cart.c menu/fatfs/ff.c menu/fatfs/ffunicode.c,$(eval $(call compile_menu,$(s))))
+$(foreach s,menu/menu.c menu/ui.c menu/panel.c menu/chip.c menu/disk.c menu/libcart/cart.c menu/fatfs/ff.c menu/fatfs/ffunicode.c,$(eval $(call compile_menu,$(s))))
 $(OUT)/menu/font.o: menu/font.c menu/font.h | $(OUT)
+	mkdir -p $(OUT)/menu
+	clang $(MFLAGS) -c $< -o $@
+$(OUT)/menu/font_small.o: menu/font_small.c menu/font.h | $(OUT)
 	mkdir -p $(OUT)/menu
 	clang $(MFLAGS) -c $< -o $@
 $(OUT)/menu.elf: $(addprefix $(OUT)/menu/,$(MENU)) $(OUT)/chain.o $(OUT)/crt0.o $(OUT)/sys.o $(OUT)/clock.o menu/link.ld

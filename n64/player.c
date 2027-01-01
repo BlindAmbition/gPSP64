@@ -1,5 +1,6 @@
 /* gPSP64: a GBA player for the N64, built on gpSP's core. */
 #include "../core/common.h"
+#include "../core/state.h"
 #include "sys.h"
 #include "save.h"
 #include "clock.h"
@@ -212,6 +213,9 @@ static const char *low;                                 /* a line at the bottom 
 static gba_test_line test_next;                         /* of the frame `due` belongs to */
 static int test_pending;
 static u32 pictures_seen, test_frames;
+static u8 *test_state;                                  /* GBA_FLAG_STATE */
+static u32 test_state_bytes;
+u32 test_back;
 static void test_push(void)
 {
     if (!test_pending || test_log.count >= TEST_LOG_FRAMES) return;
@@ -451,7 +455,7 @@ static void open_settings(void)
     watch();
     cart_read(gfx_list, CART_ROM + info.panel_at, (info.panel_bytes + 15) & ~15u);
     icache_inv(gfx_list, info.panel_bytes);
-    panel_call c = { settings, turbo, info.menu_bytes != 0, info.settings_at, on_lines != SCREEN_H ? gfx_plain() : NULL };
+    panel_call c = { settings, turbo, info.menu_bytes != 0, info.settings_at, on_lines != SCREEN_H ? gfx_plain() : NULL, &info };
     int what = ((int (*)(panel_call *))gfx_list)(&c);
     settings = c.settings;
     turbo = c.turbo;
@@ -539,6 +543,29 @@ int main(void)
 #ifdef TEST_RUNS
         if (frame_counter == info.profile_from) MARK(1000);
         if (frame_counter == info.profile_to) MARK(1001);
+        if (info.flags & GBA_FLAG_STATE && (frame_counter == info.profile_from || (frame_counter == info.profile_to && test_state))) {
+            u8 *at;
+            gfx_wait();
+            if (due) picture_complete();
+            if (frame_counter == info.profile_from) {
+                at = test_state = gamepak_take(16);
+                if (!at) printf("RULE: no memory for the state\n");
+                else {
+                    test_state_bytes = state_pack(at);
+                    at += 0x4000;
+                    for (const state_part *s = state_big; s->bytes; at += s->bytes, s++) memcpy(at, s->at, s->bytes);
+                    printf("state: %d bytes, %d\n", test_state_bytes, (int)(at - test_state));
+                }
+            } else {
+                if (!state_fits(test_state, test_state_bytes)) printf("RULE: the state does not fit\n");
+                state_unpack(test_state, test_state_bytes);
+                at = test_state + 0x4000;
+                for (const state_part *s = state_big; s->bytes; at += s->bytes, s++) memcpy(s->at, at, s->bytes);
+                state_loaded();
+                test_state = NULL;
+                test_back = info.profile_to - info.profile_from;        /* the same buttons again */
+            }
+        }
         if (info.flags & GBA_FLAG_STOP && test_frames == info.profile_to) {
             gfx_wait();
             if (due) picture_complete();
@@ -558,7 +585,7 @@ int main(void)
         if (video_busy) video_poll();
         u32 buttons = gba_buttons();
 #ifdef TEST_RUNS
-        if (test) buttons = test_buttons(script, frame_counter);
+        if (test) buttons = test_buttons(script, frame_counter - test_back);
 #endif
         update_input(buttons);
 

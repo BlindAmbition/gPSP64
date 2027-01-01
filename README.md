@@ -60,19 +60,27 @@ When you save in a game, the save goes to the save chip in your flash cartridge.
 
 The previous save file is kept with the ending `.sav.bak`. Games with a clock use the clock of the cartridge.
 
+### Save states
+
+Every game has three slots. Press C right, choose **Save state** or **Load state**, pick a slot with left and right, and press A. The states are on the SD card, in `gPSP64/states`, so they are still there after you switch off.
+
+* A state holds the game as it is at that moment, but **not the game's own save**. That stays as it is in the cartridge when you load a state. Save in the game as well now and then.
+* If you load an old state and then save in the game, some games still prefer the newer save that they find at the next start. Pokémon games do that if you have saved twice or more since the state.
+* A new version of a ROM hack may not get along with the states of the old one. You are asked before such a state is loaded.
+
 ## How well does it run?
 
 Games keep their full speed first. When a scene is too much for the console, pictures are left out instead, and only when that is not enough, the game gets slower.
 
 It has been played on an Analogue 3D with an EverDrive 64 X7. **It has not been tried on an original Nintendo 64 yet**, and with a SummerCart64 only in an emulator. Tried on the console so far:
 
-* *Pokémon Crystal Advance Redux*, a FireRed hack of 32 MB, and *Pokémon Mystery Dungeon: Red Rescue Team* run well.
+* *Pokémon* games, *Pokémon Crystal Advance Redux* (a FireRed hack of 32 MB) and *Pokémon Mystery Dungeon: Red Rescue Team* among them, run at full speed.
 * *Mario Kart: Super Circuit* is one of the hardest games for it. At the console's original clocks it has 60 FPS in the menus and 30 to 45 in races, at full speed. (Measured in a test emulator at the speed of that console.) With the console overclocked ("Unleashed"), a race was at 60 FPS.
 
 Known so far:
 
 * Games that draw with bitmaps (video modes 3 to 5) are slower: the processor draws those.
-* There are no save states, no cheats and no link cable, and nothing for games with special sensors.
+* There are no cheats and no link cable, and nothing for games with special sensors.
 * See-through colours can be one step off, and single dots at the edge of something rotated.
 
 The **debug row** shows, once a second: the speed of the game in percent, pictures shown a second, the longest time from one to the next, how busy the processor (CPU) and the graphics chip (GPU) were, and how often the sound had a gap. X1.33 at the end means that the console is overclocked.

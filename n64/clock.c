@@ -44,10 +44,10 @@ void platform_get_time(platform_time *t)
 {
     clock_tick();
 #ifdef TEST_RUNS
-    extern u32 frame_counter, test_days, test_minutes;                  /* the same time on every run */
+    extern u32 frame_counter, test_days, test_minutes, test_back;                  /* the same time on every run */
     base_days = test_days;
     base_secs = test_minutes * 60;
-    run_ticks = (u64)(frame_counter / 60) * tick_hz;
+    run_ticks = (u64)((frame_counter - test_back) / 60) * tick_hz;
 #endif
     u32 secs = base_secs + (u32)(run_ticks / tick_hz), days = base_days + secs / 86400, y = 0, m = 0;
     secs %= 86400;
